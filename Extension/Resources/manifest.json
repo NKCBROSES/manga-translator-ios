@@ -5,7 +5,8 @@
   "version": "0.1.0",
   "description": "Перевод манги и новелл на русский: OCR на устройстве и ИИ-перевод с памятью серии.",
   "permissions": [
-    "storage"
+    "storage",
+    "nativeMessaging"
   ],
   "host_permissions": [
     "https://*/*"

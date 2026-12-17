@@ -77,7 +77,7 @@ const manifest = {
   short_name: 'Manga Translator',
   version,
   description: 'Перевод манги и новелл на русский: OCR на устройстве и ИИ-перевод с памятью серии.',
-  permissions: ['storage'],
+  permissions: ['storage', 'nativeMessaging'],
   host_permissions: ['https://*/*'],
   background: { service_worker: 'background.js' },
   action: {
