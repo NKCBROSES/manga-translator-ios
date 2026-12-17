@@ -1235,12 +1235,16 @@ async function handleBoot() {
   memories.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
   let native = { ok: false, error: 'нет ответа' };
   try { native = await nativePing(); } catch (error) { native = { ok: false, error: error.message || String(error) }; }
+  const logData = await browser.storage.local.get(STORE_LAST_LOG).catch(() => ({}));
+  const lastLog = logData && logData[STORE_LAST_LOG] ? logData[STORE_LAST_LOG] : null;
   // Secret values stay in the Keychain; the popup only receives metadata and hasKey flags.
   return {
     settings,
     keys,
     memories,
     native,
+    lastLogUrl: lastLog && typeof lastLog.url === 'string' ? lastLog.url : '',
+    lastLogAt: lastLog && Number(lastLog.at) || 0,
     version: browser.runtime.getManifest().version,
     providers: PROVIDER_ORDER.map(id => {
       const meta = PROVIDERS[id];
@@ -1262,16 +1266,171 @@ async function handleKeyAdd(msg) {
   const model = String(msg.model || '').trim() || meta.defaultModel;
   if (providerId === 'openrouter' && !model.endsWith(':free')) throw new Error('Для OpenRouter укажите бесплатную модель с суффиксом :free.');
   const list = await loadKeysMeta();
-  if (list.some(item => item.provider === providerId && item.account === account && item.model === model)) {
-    // Different key for the same provider+model is allowed; it becomes a fallback route.
-  }
-  const random = Array.from(crypto.getRandomValues(new Uint8Array(4)), b => b.toString(16).padStart(2, '0')).join('');
-  const id = providerId + '-' + random;
+  const fingerprint = stableId(providerId + '|' + key);
+  const id = providerId + '-' + randomHex(4);
   await nativeRequest({ type: 'keychain.set', account: keyAccount(id), value: key });
   keySecretCache.set(id, key);
-  list.push({ id, provider: providerId, model, account, label: String(msg.label || '').slice(0, 60), enabled: true, addedAt: Date.now() });
+  list.push({ id, provider: providerId, model, account, label: String(msg.label || '').slice(0, 60), enabled: true, addedAt: Date.now(), fp: fingerprint });
   await saveKeysMeta(list);
   return { id };
+}
+
+function randomHex(bytes = 4) {
+  return Array.from(crypto.getRandomValues(new Uint8Array(bytes)), b => b.toString(16).padStart(2, '0')).join('');
+}
+
+// ---------------------------------------------------------------------------
+// Import keys from the old userscript's files (manga-translator-keys.json,
+// API-KEYS.txt, .env). Accepts flat JSON objects and NAME=value / NAME: value lines.
+
+function collectLegacyKeyValues(source) {
+  const text = String(source || '').slice(0, 200_000);
+  const values = {};
+  try {
+    const parsed = JSON.parse(text.trim());
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      for (const [name, value] of Object.entries(parsed)) {
+        if (typeof value === 'string' && value.trim()) values[name.trim()] = value.trim();
+      }
+    }
+  } catch { /* not JSON; parse as text below */ }
+  const namePattern = /\b([A-Z][A-Z0-9_]*(?:_API_KEY(?:_\d+)?|_ACCOUNT_ID(?:_\d+)?))\b/g;
+  const rows = text.split(/\r?\n/);
+  for (const [index, line] of rows.entries()) {
+    namePattern.lastIndex = 0;
+    let match;
+    while ((match = namePattern.exec(line))) {
+      const name = match[1];
+      if (values[name]) continue;
+      const after = line.slice(match.index + name.length);
+      let value = '';
+      const inline = after.match(/^\s*[:=]\s*[`"']?([A-Za-z0-9_.+/=-]{8,512})[`"']?/);
+      if (inline) value = inline[1];
+      else if (/^\s*$/.test(after)) {
+        const below = (rows[index + 1] || '').match(/^\s*[^:]{1,24}:\s*[`"']?([A-Za-z0-9_.+/=-]{8,512})[`"']?\s*$/);
+        if (below) value = below[1];
+      }
+      if (/^[\w.+/=-]{8,512}$/.test(value)) values[name] = value;
+    }
+  }
+  // Old TXT reports often mention the Cloudflare account as "Account ID: <32 hex>"
+  // instead of CLOUDFLARE_ACCOUNT_ID. Pick such hex tokens in order of appearance.
+  const accountNames = Object.keys(values).filter(name => /^CLOUDFLARE_ACCOUNT_ID(_\d+)?$/.test(name));
+  if (!accountNames.length) {
+    const hexes = [];
+    for (const match of text.matchAll(/\b[a-f\d]{32}\b/gi)) {
+      const value = match[0].toLowerCase();
+      if (!hexes.includes(value)) hexes.push(value);
+    }
+    const keyNames = Object.keys(values)
+      .filter(name => /^CLOUDFLARE_API_KEY(_\d+)?$/.test(name))
+      .sort((a, b) => keySlotNumber(a, 'CLOUDFLARE') - keySlotNumber(b, 'CLOUDFLARE'));
+    keyNames.forEach((name, index) => {
+      if (hexes[index]) values[name.replace('API_KEY', 'ACCOUNT_ID')] = hexes[index];
+    });
+  }
+  return values;
+}
+
+function keySlotNumber(name, prefix) {
+  const suffix = name.replace(prefix + '_API_KEY', '');
+  return suffix ? Number(suffix.slice(1)) : 1;
+}
+
+async function handleKeysImport(msg) {
+  const values = collectLegacyKeyValues(msg.text);
+  const list = await loadKeysMeta();
+  const fingerprints = new Set(list.map(item => item.fp).filter(Boolean));
+  const summary = {};
+  let added = 0, skipped = 0;
+  for (const prefix of ['GROQ', 'GEMINI', 'CLOUDFLARE', 'OPENROUTER', 'COHERE']) {
+    const providerId = prefix.toLowerCase();
+    const meta = PROVIDERS[providerId];
+    const names = Object.keys(values)
+      .filter(name => new RegExp('^' + prefix + '_API_KEY(_\\d+)?$').test(name))
+      .sort((a, b) => keySlotNumber(a, prefix) - keySlotNumber(b, prefix));
+    for (const name of names) {
+      const key = values[name];
+      const suffix = name.replace(prefix + '_API_KEY', ''); // '' or '_2'
+      const account = providerId === 'cloudflare' ? (values[prefix + '_ACCOUNT_ID' + suffix] || '') : '';
+      if (!/^[\w.+/=-]{16,512}$/.test(key) || /\s/.test(key)) { skipped++; continue; }
+      const detected = detectProvider(key);
+      if (detected && detected !== providerId) { skipped++; continue; }
+      if (meta.needsAccount && !/^[a-f\d]{32}$/i.test(account)) { skipped++; continue; }
+      const fingerprint = stableId(providerId + '|' + key);
+      if (fingerprints.has(fingerprint)) { skipped++; continue; }
+      const id = providerId + '-' + randomHex(4);
+      try {
+        await nativeRequest({ type: 'keychain.set', account: keyAccount(id), value: key });
+      } catch { skipped++; continue; }
+      keySecretCache.set(id, key);
+      const slot = suffix ? suffix.replace('_', '') : '';
+      list.push({
+        id, provider: providerId, model: meta.defaultModel, account,
+        label: slot ? 'ключ ' + slot : '', enabled: true, addedAt: Date.now(), fp: fingerprint
+      });
+      fingerprints.add(fingerprint);
+      added++;
+      summary[meta.name] = (summary[meta.name] || 0) + 1;
+    }
+  }
+  if (added) await saveKeysMeta(list);
+  return { added, skipped, summary };
+}
+
+// ---------------------------------------------------------------------------
+// Diagnostic log upload (paste service) — no secrets, only stage/timing/error lines.
+
+const STORE_LAST_LOG = 'mt-last-log';
+
+function sanitizeLogText(value) {
+  return String(value || '').slice(0, 60_000)
+    .replace(/(gsk_|sk-or-v1-|AIza)[A-Za-z0-9_\-./+=]{6,}/g, '$1***')
+    .replace(/(Bearer\s+)[A-Za-z0-9_\-./+=]+/gi, '$1***')
+    .replace(/((?:api[_-]?key|token|password|authorization|secret)\s*[:=]\s*)[^\s"']+/gi, '$1***');
+}
+
+async function handleLogUpload(msg) {
+  const metas = await loadKeysMeta();
+  const remoteData = await browser.storage.local.get(STORE_REMOTE_CONFIG).catch(() => ({}));
+  const remoteSaved = remoteData && remoteData[STORE_REMOTE_CONFIG];
+  const header = [
+    'Manga Translator ' + browser.runtime.getManifest().version,
+    'time: ' + new Date().toISOString(),
+    'note: ' + sanitizeLogText(msg.note || '').slice(0, 200),
+    'keys: ' + metas.length + ' [' + [...new Set(metas.map(item => item.provider))].join(', ') + ']',
+    'remoteConfigFetchedAt: ' + (remoteSaved && remoteSaved.fetchedAt ? new Date(remoteSaved.fetchedAt).toISOString() : 'never'),
+    ''
+  ].join('\n');
+  const body = header + sanitizeLogText(msg.text);
+  const attempts = [
+    async () => {
+      const res = await fetch('https://dpaste.com/api/v2/', {
+        method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: 'content=' + encodeURIComponent(body) + '&syntax=text&expiry_days=14'
+      });
+      if (!res.ok) throw new Error('dpaste ' + res.status);
+      const url = (await res.text()).trim();
+      if (!/^https:\/\/\S+$/.test(url)) throw new Error('dpaste: неожиданный ответ');
+      return url;
+    },
+    async () => {
+      const res = await fetch('https://paste.rs/', { method: 'POST', headers: { 'Content-Type': 'text/plain; charset=utf-8' }, body });
+      if (!res.ok) throw new Error('paste.rs ' + res.status);
+      const url = (await res.text()).trim();
+      if (!/^https:\/\/\S+$/.test(url)) throw new Error('paste.rs: неожиданный ответ');
+      return url;
+    }
+  ];
+  const errors = [];
+  for (const attempt of attempts) {
+    try {
+      const url = await attempt();
+      await browser.storage.local.set({ [STORE_LAST_LOG]: { url, at: Date.now() } });
+      return { url };
+    } catch (error) { errors.push(String(error && error.message || error)); }
+  }
+  throw new Error('Не удалось отправить лог: ' + errors.join('; '));
 }
 
 async function handleKeyRemove(msg) {
@@ -1341,6 +1500,17 @@ function arrayBufferToBase64(buffer) {
   return btoa(binary);
 }
 
+function sniffImageMime(bytes) {
+  const at = (offset, signature) => signature.every((byte, i) => bytes[offset + i] === byte);
+  if (at(0, [0xFF, 0xD8, 0xFF])) return 'image/jpeg';
+  if (at(0, [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])) return 'image/png';
+  if (at(0, [0x52, 0x49, 0x46, 0x46]) && at(8, [0x57, 0x45, 0x42, 0x50])) return 'image/webp';
+  if (at(0, [0x47, 0x49, 0x46, 0x38])) return 'image/gif';
+  if (at(4, [0x66, 0x74, 0x79, 0x70, 0x61, 0x76, 0x69, 0x66])) return 'image/avif';
+  if (at(0, [0x42, 0x4D])) return 'image/bmp';
+  return '';
+}
+
 /** Download a page image in the background (no page CORS/taint restrictions). */
 async function handleFetchImage(msg) {
   const raw = String(msg.url || '');
@@ -1349,21 +1519,35 @@ async function handleFetchImage(msg) {
   if (url.protocol !== 'https:' || !url.hostname.includes('.') || /^(?:\d+\.|localhost$)|\.(?:local|internal)$/i.test(url.hostname) || url.username || url.password) {
     throw new Error('Адрес картинки не поддерживается.');
   }
+  const referrer = typeof msg.referrer === 'string' && /^https:\/\//i.test(msg.referrer) ? msg.referrer : '';
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 25_000);
   let response;
   try {
-    response = await fetch(url.href, { credentials: 'omit', redirect: 'follow', signal: controller.signal });
+    const baseOptions = {
+      credentials: 'omit', redirect: 'follow', signal: controller.signal,
+      headers: { Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8' }
+    };
+    // Some CDNs check the Referer; try with the page URL first, then without it.
+    if (referrer) {
+      try { response = await fetch(url.href, { ...baseOptions, referrer }); }
+      catch { response = await fetch(url.href, baseOptions); }
+    } else {
+      response = await fetch(url.href, baseOptions);
+    }
   } catch (error) {
     throw new Error(error && error.name === 'AbortError' ? 'Картинка не загрузилась вовремя.' : 'Не удалось скачать картинку.');
   } finally { clearTimeout(timer); }
   if (!response.ok) throw new Error('Сервер вернул HTTP ' + response.status + ' для картинки.');
   const type = String(response.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
-  if (!/^image\/(?:jpeg|jpg|png|webp|avif|gif|bmp|heic|heif)$/.test(type)) throw new Error('Ответ сервера не является изображением.');
   const buffer = await response.arrayBuffer();
+  if (!buffer.byteLength) throw new Error('Сервер вернул пустой файл картинки.');
   if (buffer.byteLength > 25_000_000) throw new Error('Картинка слишком большая (больше 25 МБ).');
-  const mime = type === 'image/jpg' ? 'image/jpeg' : type;
-  return { dataUrl: 'data:' + mime + ';base64,' + arrayBufferToBase64(buffer) };
+  let mime = type === 'image/jpg' ? 'image/jpeg' : type;
+  // Many CDNs answer with application/octet-stream: trust the magic bytes instead.
+  if (!/^image\/(?:jpeg|png|webp|avif|gif|bmp|heic|heif)$/.test(mime)) mime = sniffImageMime(new Uint8Array(buffer, 0, Math.min(32, buffer.byteLength)));
+  if (!mime) throw new Error('Ответ сервера не является изображением (' + (type || 'без content-type') + ').');
+  return { dataUrl: 'data:' + mime + ';base64,' + arrayBufferToBase64(buffer), mime, bytes: buffer.byteLength };
 }
 
 async function handleOcr(msg) {
@@ -1388,6 +1572,8 @@ async function handleMessage(message) {
     case 'mt-key-add': return handleKeyAdd(message);
     case 'mt-key-remove': return handleKeyRemove(message);
     case 'mt-key-test': return handleKeyTest(message);
+    case 'mt-keys-import': return handleKeysImport(message);
+    case 'mt-log-upload': return handleLogUpload(message);
     case 'mt-memory-list': return handleMemoryList();
     case 'mt-memory-get': return handleMemoryGet(message);
     case 'mt-memory-delete': return handleMemoryDelete(message);

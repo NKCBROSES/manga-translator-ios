@@ -683,8 +683,10 @@ function blobToDataUrl(blob) {
 
 async function resolveCleanSource(img) {
   if (img.complete && img.naturalWidth && isCleanElement(img)) {
+    traceDiag('Картинка: читаю напрямую со страницы');
     return { element: img, cleanup() {}, width: img.naturalWidth, height: img.naturalHeight };
   }
+  traceDiag('Картинка: прямое чтение недоступно (кросс-домен), пробую загрузку');
   const urls = [];
   for (const candidate of [img.currentSrc, img.dataset && img.dataset.original, img.dataset && img.dataset.src, img.dataset && img.dataset.lazySrc, img.src]) {
     if (!candidate) continue;
@@ -708,13 +710,37 @@ async function resolveCleanSource(img) {
         if (blob.size > 30_000_000) throw new Error('файл слишком большой');
         dataUrl = await blobToDataUrl(blob);
       } else if (url.startsWith('https://')) {
-        const response = await sendMessage({ type: 'mt-fetch-image', url });
-        dataUrl = response && response.dataUrl ? response.dataUrl : '';
+        let host = '?';
+        try { host = new URL(url).hostname; } catch { /* ignore */ }
+        // 1) Page-context CORS fetch: the image is usually already in the browser cache.
+        try {
+          const pageResponse = await fetch(url, { mode: 'cors', credentials: 'omit', signal: AbortSignal.timeout?.(8000) });
+          if (pageResponse.ok) {
+            const blob = await pageResponse.blob();
+            if (blob.size && blob.size <= 25_000_000) {
+              dataUrl = await blobToDataUrl(blob);
+              traceDiag('Картинка ' + host + ': fetch со страницы OK, ' + Math.round(blob.size / 1024) + ' КБ');
+            }
+          } else {
+            traceDiag('Картинка ' + host + ': fetch со страницы HTTP ' + pageResponse.status);
+          }
+        } catch (error) {
+          traceDiag('Картинка ' + host + ': fetch со страницы не вышел (' + String((error && error.message) || error).slice(0, 70) + ')');
+        }
+        // 2) Background fetch with host permissions (no page CORS/taint restrictions).
+        if (!dataUrl) {
+          const response = await sendMessage({ type: 'mt-fetch-image', url, referrer: location.href }, 35_000);
+          dataUrl = response && response.dataUrl ? response.dataUrl : '';
+          if (dataUrl) traceDiag('Картинка ' + host + ': фоновая загрузка OK, ' + Math.round((dataUrl.length * 0.75) / 1024) + ' КБ');
+        }
       }
       if (!dataUrl) throw new Error('нет данных');
       const element = await decodeDataUrl(dataUrl);
       return { element, cleanup() {}, width: element.naturalWidth, height: element.naturalHeight };
-    } catch (error) { lastError = error; }
+    } catch (error) {
+      lastError = error;
+      traceDiag('Источник не сработал: ' + String((error && error.message) || error).slice(0, 140));
+    }
   }
   const details = lastError && lastError.message ? ' (' + String(lastError.message).slice(0, 80) + ')' : '';
   throw Object.assign(new Error('Не удалось прочитать изображение страницы' + details + '.'), { code: 'reader-image' });
@@ -1486,6 +1512,38 @@ function sendMessage(message, timeoutMs = 60_000) {
   });
 }
 
+/** Uploads the in-page diagnostic journal (no keys, no image data) and returns a short URL. */
+async function uploadLog(note) {
+  const text = [
+    '--- страница ---',
+    'URL: ' + location.href,
+    'UA: ' + navigator.userAgent,
+    'Viewport: ' + innerWidth + 'x' + innerHeight + (window.visualViewport ? ' · visual ' + Math.round(window.visualViewport.width) + 'x' + Math.round(window.visualViewport.height) : ''),
+    'Язык: ' + settings.sourceLanguage + ' · SFX: ' + settings.sfx,
+    '',
+    '--- журнал ---',
+    ...diagLines
+  ].join('\n');
+  const response = await sendMessage({ type: 'mt-log-upload', text, note: note || '' }, 25_000);
+  if (!response || !response.url) throw new Error('Сервис не вернул ссылку');
+  traceDiag('Лог отправлен: ' + response.url);
+  return response.url;
+}
+
+async function sendLogFromMenu() {
+  const out = ui('mt-log-url');
+  if (out) out.textContent = 'Отправляю лог…';
+  try {
+    const url = await uploadLog('manual');
+    if (out) out.textContent = 'Лог: ' + url;
+    notify('Лог отправлен: ' + url, 8000);
+  } catch (error) {
+    const message = 'Не удалось отправить лог: ' + ((error && error.message) || error);
+    if (out) out.textContent = message;
+    traceDiag(message);
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Notifications and menu
 
@@ -1746,7 +1804,9 @@ async function translateManga(job, options = {}) {
           processed.set(page.img, { src: page.source, at: Date.now(), error: 'translate' });
         }
         traceDiag('Текст: ошибка за ' + Math.round(performance.now() - started) + ' мс · ' + ((error && error.message) || error));
-        notify(((error && error.message) || 'Ошибка перевода') + ' Страницы можно повторить нажатием кнопки.', 6500);
+        let logUrl = '';
+        try { logUrl = await uploadLog('translate-error'); } catch (logError) { traceDiag('Отправка лога: ошибка · ' + ((logError && logError.message) || logError)); }
+        notify(((error && error.message) || 'Ошибка перевода') + ' Страницы можно повторить нажатием кнопки.' + (logUrl ? ' Лог: ' + logUrl : ''), 8000);
         if (auto) stopFollowing();
         continue;
       }
@@ -1777,7 +1837,12 @@ async function translateManga(job, options = {}) {
     notify('Перевод главы · ' + done + ' из ' + total + (route ? ' · ' + route : ''), 0);
   }
   if (job.aborted) return;
-  if (!done && failed) throw new Error('Не удалось перевести страницы. Проверьте настройки и попробуйте ещё раз.');
+  if (!done && failed) {
+    let logUrl = '';
+    try { logUrl = await uploadLog('prepare-failed'); }
+    catch (error) { traceDiag('Отправка лога: ошибка · ' + ((error && error.message) || error)); }
+    throw new Error('Не удалось перевести страницы. Проверьте настройки и попробуйте ещё раз.' + (logUrl ? ' Лог отправлен: ' + logUrl : ''));
+  }
   const unplacedCount = unplacedItems.length;
   if (auto) {
     if (done) notify('Перевод главы · ' + done + ' из ' + total + (unplacedCount ? ' · реплик в меню: ' + unplacedCount : ''), 3500);
@@ -2039,6 +2104,7 @@ function buildUi() {
     #mt-unplaced-list { white-space: pre-wrap; overflow-wrap: anywhere; color: #cbd7ec; }
     #mt-menu small { color: #8ea0b8; font-weight: 400; }
     #mt-diag-text { white-space: pre-wrap; overflow-wrap: anywhere; font: 11px/1.4 ui-monospace, Menlo, monospace; color: #cbd7ec; max-height: 200px; overflow: auto; margin: 0; -webkit-user-select: text; user-select: text; }
+    #mt-log-url { word-break: break-all; -webkit-user-select: text; user-select: text; color: #cbd7ec; font-size: 11px; }
     #mt-menu summary { cursor: pointer; }
   </style>
   <button id="mt-button" type="button" aria-label="Перевести страницу" aria-controls="mt-menu" aria-expanded="false" hidden>
@@ -2051,7 +2117,7 @@ function buildUi() {
     <button id="mt-single" type="button" hidden>Перевести текущую страницу</button>
     <button id="mt-stop" type="button" hidden>Остановить перевод</button>
     <button id="mt-test-ocr" type="button">Проверить OCR на устройстве</button>
-    <details id="mt-diag"><summary>Диагностика</summary><pre id="mt-diag-text"></pre></details>
+    <details id="mt-diag"><summary>Диагностика</summary><button id="mt-send-log" type="button">Отправить лог</button><output id="mt-log-url"></output><pre id="mt-diag-text"></pre></details>
     <button id="mt-original" type="button">Показать оригинал</button>
     <button id="mt-close" type="button">Закрыть</button>
   </section>
@@ -2065,6 +2131,7 @@ function buildUi() {
   ui('mt-original').addEventListener('click', event => { if (event.isTrusted) showOriginal(); });
   ui('mt-close').addEventListener('click', event => { if (event.isTrusted) closeMenu(); });
   ui('mt-test-ocr').addEventListener('click', event => { if (event.isTrusted) testNativeOcr(); });
+  ui('mt-send-log').addEventListener('click', event => { if (event.isTrusted) sendLogFromMenu(); });
 }
 
 async function initContent() {

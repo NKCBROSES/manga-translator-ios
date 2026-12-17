@@ -73,6 +73,38 @@ function sendMessage(message, timeoutMs = 60_000) {
   });
 }
 
+/** Uploads the in-page diagnostic journal (no keys, no image data) and returns a short URL. */
+async function uploadLog(note) {
+  const text = [
+    '--- страница ---',
+    'URL: ' + location.href,
+    'UA: ' + navigator.userAgent,
+    'Viewport: ' + innerWidth + 'x' + innerHeight + (window.visualViewport ? ' · visual ' + Math.round(window.visualViewport.width) + 'x' + Math.round(window.visualViewport.height) : ''),
+    'Язык: ' + settings.sourceLanguage + ' · SFX: ' + settings.sfx,
+    '',
+    '--- журнал ---',
+    ...diagLines
+  ].join('\n');
+  const response = await sendMessage({ type: 'mt-log-upload', text, note: note || '' }, 25_000);
+  if (!response || !response.url) throw new Error('Сервис не вернул ссылку');
+  traceDiag('Лог отправлен: ' + response.url);
+  return response.url;
+}
+
+async function sendLogFromMenu() {
+  const out = ui('mt-log-url');
+  if (out) out.textContent = 'Отправляю лог…';
+  try {
+    const url = await uploadLog('manual');
+    if (out) out.textContent = 'Лог: ' + url;
+    notify('Лог отправлен: ' + url, 8000);
+  } catch (error) {
+    const message = 'Не удалось отправить лог: ' + ((error && error.message) || error);
+    if (out) out.textContent = message;
+    traceDiag(message);
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Notifications and menu
 
@@ -333,7 +365,9 @@ async function translateManga(job, options = {}) {
           processed.set(page.img, { src: page.source, at: Date.now(), error: 'translate' });
         }
         traceDiag('Текст: ошибка за ' + Math.round(performance.now() - started) + ' мс · ' + ((error && error.message) || error));
-        notify(((error && error.message) || 'Ошибка перевода') + ' Страницы можно повторить нажатием кнопки.', 6500);
+        let logUrl = '';
+        try { logUrl = await uploadLog('translate-error'); } catch (logError) { traceDiag('Отправка лога: ошибка · ' + ((logError && logError.message) || logError)); }
+        notify(((error && error.message) || 'Ошибка перевода') + ' Страницы можно повторить нажатием кнопки.' + (logUrl ? ' Лог: ' + logUrl : ''), 8000);
         if (auto) stopFollowing();
         continue;
       }
@@ -364,7 +398,12 @@ async function translateManga(job, options = {}) {
     notify('Перевод главы · ' + done + ' из ' + total + (route ? ' · ' + route : ''), 0);
   }
   if (job.aborted) return;
-  if (!done && failed) throw new Error('Не удалось перевести страницы. Проверьте настройки и попробуйте ещё раз.');
+  if (!done && failed) {
+    let logUrl = '';
+    try { logUrl = await uploadLog('prepare-failed'); }
+    catch (error) { traceDiag('Отправка лога: ошибка · ' + ((error && error.message) || error)); }
+    throw new Error('Не удалось перевести страницы. Проверьте настройки и попробуйте ещё раз.' + (logUrl ? ' Лог отправлен: ' + logUrl : ''));
+  }
   const unplacedCount = unplacedItems.length;
   if (auto) {
     if (done) notify('Перевод главы · ' + done + ' из ' + total + (unplacedCount ? ' · реплик в меню: ' + unplacedCount : ''), 3500);
@@ -626,6 +665,7 @@ function buildUi() {
     #mt-unplaced-list { white-space: pre-wrap; overflow-wrap: anywhere; color: #cbd7ec; }
     #mt-menu small { color: #8ea0b8; font-weight: 400; }
     #mt-diag-text { white-space: pre-wrap; overflow-wrap: anywhere; font: 11px/1.4 ui-monospace, Menlo, monospace; color: #cbd7ec; max-height: 200px; overflow: auto; margin: 0; -webkit-user-select: text; user-select: text; }
+    #mt-log-url { word-break: break-all; -webkit-user-select: text; user-select: text; color: #cbd7ec; font-size: 11px; }
     #mt-menu summary { cursor: pointer; }
   </style>
   <button id="mt-button" type="button" aria-label="Перевести страницу" aria-controls="mt-menu" aria-expanded="false" hidden>
@@ -638,7 +678,7 @@ function buildUi() {
     <button id="mt-single" type="button" hidden>Перевести текущую страницу</button>
     <button id="mt-stop" type="button" hidden>Остановить перевод</button>
     <button id="mt-test-ocr" type="button">Проверить OCR на устройстве</button>
-    <details id="mt-diag"><summary>Диагностика</summary><pre id="mt-diag-text"></pre></details>
+    <details id="mt-diag"><summary>Диагностика</summary><button id="mt-send-log" type="button">Отправить лог</button><output id="mt-log-url"></output><pre id="mt-diag-text"></pre></details>
     <button id="mt-original" type="button">Показать оригинал</button>
     <button id="mt-close" type="button">Закрыть</button>
   </section>
@@ -652,6 +692,7 @@ function buildUi() {
   ui('mt-original').addEventListener('click', event => { if (event.isTrusted) showOriginal(); });
   ui('mt-close').addEventListener('click', event => { if (event.isTrusted) closeMenu(); });
   ui('mt-test-ocr').addEventListener('click', event => { if (event.isTrusted) testNativeOcr(); });
+  ui('mt-send-log').addEventListener('click', event => { if (event.isTrusted) sendLogFromMenu(); });
 }
 
 async function initContent() {

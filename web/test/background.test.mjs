@@ -215,6 +215,68 @@ test('background: translation batch fills series memory and reuses it in later c
   assert.equal(tested.ok, true);
 });
 
+test('background: imports keys from old JSON/TXT files and uploads sanitized logs', async () => {
+  const bg = createSandbox();
+  const uploads = [];
+  bg.setFetch(async (url, options) => {
+    if (String(url).includes('dpaste.com')) {
+      uploads.push(String(options.body || ''));
+      return new Response('https://dpaste.com/ABC123', { status: 200 });
+    }
+    return new Response('{}', { status: 500 });
+  });
+
+  const json = JSON.stringify({
+    GROQ_API_KEY: 'gsk_aaaaaaaaaaaaaaaaaaaaaaaa',
+    GROQ_API_KEY_2: 'gsk_bbbbbbbbbbbbbbbbbbbbbbbb',
+    GEMINI_API_KEY_2: 'AIzaCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC',
+    CLOUDFLARE_API_KEY: 'cfkey_dddddddddddddddddddd',
+    CLOUDFLARE_ACCOUNT_ID: '0123456789abcdef0123456789abcdef',
+    OPENROUTER_API_KEY: 'sk-or-v1-eeeeeeeeeeeeeeeeeeeeeeeeeeee',
+    COHERE_API_KEY: 'short'
+  });
+  const imported = await bg.send({ type: 'mt-keys-import', text: json });
+  assert.equal(imported.added, 5); // 2 Groq + Gemini + Cloudflare + OpenRouter; short Cohere skipped
+  assert.equal(imported.skipped, 1);
+  assert.equal(imported.summary.Groq, 2);
+  const boot = await bg.send({ type: 'mt-boot' });
+  assert.equal(boot.keys.length, 5);
+  assert.deepEqual(boot.keys.map(key => key.provider), ['groq', 'groq', 'gemini', 'cloudflare', 'openrouter']);
+  const cf = boot.keys.find(key => key.provider === 'cloudflare');
+  assert.equal(cf.account, '0123456789abcdef0123456789abcdef');
+  assert.ok(bg.keychain.has('key:' + cf.id));
+  assert.ok(!JSON.stringify([...bg.storage]).includes('gsk_aaaaaaaaaaaaaaaaaaaaaaaa'));
+
+  // Importing the same file again adds nothing.
+  const again = await bg.send({ type: 'mt-keys-import', text: json });
+  assert.equal(again.added, 0);
+  assert.equal(again.skipped, 6);
+
+  // TXT / ENV text with the Cloudflare account written as "Account ID: <32 hex>".
+  const txt = [
+    'GROQ_API_KEY: gsk_ffffffffffffffffffffffff',
+    'CLOUDFLARE_API_KEY=cfkey_gggggggggggggggggggg',
+    'Account ID: fedcba9876543210fedcba9876543210'
+  ].join('\n');
+  const fromText = await bg.send({ type: 'mt-keys-import', text: txt });
+  assert.equal(fromText.added, 2);
+  const boot2 = await bg.send({ type: 'mt-boot' });
+  const cf2 = boot2.keys.filter(key => key.provider === 'cloudflare').find(key => key.account === 'fedcba9876543210fedcba9876543210');
+  assert.ok(cf2, 'cloudflare account id picked from the TXT report');
+
+  // Log upload: secrets are masked before leaving the device, the URL is remembered.
+  const log = await bg.send({ type: 'mt-log-upload', text: 'строка журнала\nключ gsk_abcdefghijklmnop Authorization: Bearer sk-or-v1-zzzzzzzzzzzzzzzzzzzz', note: 'test' });
+  assert.equal(log.url, 'https://dpaste.com/ABC123');
+  assert.equal(uploads.length, 1);
+  const sent = decodeURIComponent(uploads[0].replace(/\+/g, ' '));
+  assert.ok(!sent.includes('gsk_abcdefghijklmnop'));
+  assert.ok(!sent.includes('sk-or-v1-zzzzzzzzzzzzzzzzzzzz'));
+  assert.match(sent, /gsk_\*\*\*/);
+  assert.match(sent, /Authorization: \*\*\*/);
+  assert.match(sent, /Manga Translator 0\.1\.0/);
+  assert.equal((await bg.send({ type: 'mt-boot' })).lastLogUrl, 'https://dpaste.com/ABC123');
+});
+
 test('background: errors are reported clearly (no keys, auth failure, native OCR)', async () => {
   const bg = createSandbox();
   await assert.rejects(bg.send({

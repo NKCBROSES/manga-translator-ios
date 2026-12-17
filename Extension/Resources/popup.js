@@ -161,6 +161,18 @@ function renderMemories() {
   }));
 }
 
+function renderLastLog() {
+  const box = byId('last-log');
+  if (!box) return;
+  if (state && state.lastLogUrl) {
+    box.hidden = false;
+    box.textContent = 'Последний отправленный лог: ' + state.lastLogUrl;
+  } else {
+    box.hidden = true;
+    box.textContent = '';
+  }
+}
+
 function render() {
   if (!state) return;
   byId('version').textContent = state.version ? 'v' + state.version : '';
@@ -169,6 +181,7 @@ function render() {
   renderKeys();
   renderSettings();
   renderMemories();
+  renderLastLog();
 }
 
 async function refresh() {
@@ -182,8 +195,42 @@ async function refresh() {
   }
 }
 
+async function importKeyText(text) {
+  const status = byId('import-status');
+  status.textContent = 'Разбираю ключи…';
+  try {
+    const result = await rpc({ type: 'mt-keys-import', text });
+    const parts = Object.entries(result.summary || {}).map(([name, count]) => name + ': ' + count);
+    status.textContent = 'Добавлено ключей: ' + result.added + (parts.length ? ' (' + parts.join(', ') + ')' : '') +
+      (result.skipped ? ' · пропущено: ' + result.skipped : '') +
+      (result.added ? '. Нажмите «Проверить» у ключа.' : '. Новых ключей не найдено.');
+    await refresh();
+  } catch (error) {
+    status.textContent = error.message;
+  }
+}
+
 function bind() {
   byId('key-provider').addEventListener('change', syncProviderFields);
+
+  byId('import-files').addEventListener('change', async event => {
+    const input = event.currentTarget || byId('import-files');
+    const files = [...(input.files || [])];
+    if (!files.length) return;
+    let text = '';
+    for (const file of files) {
+      try { if (file.size <= 200_000) text += '\n' + await file.text(); } catch { /* ignore unreadable file */ }
+    }
+    input.value = '';
+    await importKeyText(text);
+  });
+
+  byId('import-text-btn').addEventListener('click', async () => {
+    const area = byId('import-text');
+    if (!area.value.trim()) { byId('import-status').textContent = 'Вставьте текст файла с ключами.'; return; }
+    await importKeyText(area.value);
+    area.value = '';
+  });
 
   byId('key-add').addEventListener('click', async () => {
     const button = byId('key-add');

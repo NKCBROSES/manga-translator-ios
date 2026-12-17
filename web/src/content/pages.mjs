@@ -42,8 +42,10 @@ function blobToDataUrl(blob) {
 
 async function resolveCleanSource(img) {
   if (img.complete && img.naturalWidth && isCleanElement(img)) {
+    traceDiag('Картинка: читаю напрямую со страницы');
     return { element: img, cleanup() {}, width: img.naturalWidth, height: img.naturalHeight };
   }
+  traceDiag('Картинка: прямое чтение недоступно (кросс-домен), пробую загрузку');
   const urls = [];
   for (const candidate of [img.currentSrc, img.dataset && img.dataset.original, img.dataset && img.dataset.src, img.dataset && img.dataset.lazySrc, img.src]) {
     if (!candidate) continue;
@@ -67,13 +69,37 @@ async function resolveCleanSource(img) {
         if (blob.size > 30_000_000) throw new Error('файл слишком большой');
         dataUrl = await blobToDataUrl(blob);
       } else if (url.startsWith('https://')) {
-        const response = await sendMessage({ type: 'mt-fetch-image', url });
-        dataUrl = response && response.dataUrl ? response.dataUrl : '';
+        let host = '?';
+        try { host = new URL(url).hostname; } catch { /* ignore */ }
+        // 1) Page-context CORS fetch: the image is usually already in the browser cache.
+        try {
+          const pageResponse = await fetch(url, { mode: 'cors', credentials: 'omit', signal: AbortSignal.timeout?.(8000) });
+          if (pageResponse.ok) {
+            const blob = await pageResponse.blob();
+            if (blob.size && blob.size <= 25_000_000) {
+              dataUrl = await blobToDataUrl(blob);
+              traceDiag('Картинка ' + host + ': fetch со страницы OK, ' + Math.round(blob.size / 1024) + ' КБ');
+            }
+          } else {
+            traceDiag('Картинка ' + host + ': fetch со страницы HTTP ' + pageResponse.status);
+          }
+        } catch (error) {
+          traceDiag('Картинка ' + host + ': fetch со страницы не вышел (' + String((error && error.message) || error).slice(0, 70) + ')');
+        }
+        // 2) Background fetch with host permissions (no page CORS/taint restrictions).
+        if (!dataUrl) {
+          const response = await sendMessage({ type: 'mt-fetch-image', url, referrer: location.href }, 35_000);
+          dataUrl = response && response.dataUrl ? response.dataUrl : '';
+          if (dataUrl) traceDiag('Картинка ' + host + ': фоновая загрузка OK, ' + Math.round((dataUrl.length * 0.75) / 1024) + ' КБ');
+        }
       }
       if (!dataUrl) throw new Error('нет данных');
       const element = await decodeDataUrl(dataUrl);
       return { element, cleanup() {}, width: element.naturalWidth, height: element.naturalHeight };
-    } catch (error) { lastError = error; }
+    } catch (error) {
+      lastError = error;
+      traceDiag('Источник не сработал: ' + String((error && error.message) || error).slice(0, 140));
+    }
   }
   const details = lastError && lastError.message ? ' (' + String(lastError.message).slice(0, 80) + ')' : '';
   throw Object.assign(new Error('Не удалось прочитать изображение страницы' + details + '.'), { code: 'reader-image' });

@@ -26,6 +26,14 @@
         <button id="key-add" type="button" class="primary">Добавить ключ</button>
         <output id="key-status"></output>
       </details>
+      <details id="import-keys">
+        <summary>Импорт ключей из старого файла (JSON / TXT / ENV)</summary>
+        <p class="hint">Подойдёт <code>manga-translator-keys.json</code> от старого скрипта, <code>API-KEYS.txt</code> или <code>.env</code>: понимает <code>GROQ_API_KEY</code>, <code>GEMINI_API_KEY_2</code>, <code>CLOUDFLARE_ACCOUNT_ID</code> и т. п. Повторы пропускаются.</p>
+        <label>Файлы ключей <input id="import-files" type="file" multiple accept=".json,.txt,.env,application/json,text/plain"></label>
+        <label>Или вставьте текст файла <textarea id="import-text" rows="4" placeholder='{"GROQ_API_KEY": "gsk_…", "GEMINI_API_KEY": "AIza…"}'></textarea></label>
+        <button id="import-text-btn" type="button">Импортировать текст</button>
+        <output id="import-status"></output>
+      </details>
     </section>
 
     <section>
@@ -66,8 +74,10 @@
       <ol>
         <li>Откройте главу манги или новеллы в Safari.</li>
         <li>Нажмите полупрозрачную кнопку с облачками у края экрана. Долгое нажатие открывает меню (остановить, показать оригинал, реплики без точной позиции).</li>
-        <li>Новые страницы при прокрутке переводятся по повторному нажатию кнопки.</li>
+        <li>Новые страницы при прокрутке переводятся автоматически. Остановить — долгое нажатие → «Остановить перевод».</li>
+        <li>Если что-то не работает: долгое нажатие → «Отправить лог» (или кнопка ниже) — появится короткая ссылка на журнал, её можно переслать разработчику.</li>
       </ol>
+      <p id="last-log" class="hint" hidden></p>
     </section>
   </main>
 
