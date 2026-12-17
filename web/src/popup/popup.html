@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Переводчик манги</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <header>
+    <h1>Переводчик манги <span id="version"></span></h1>
+    <p id="native-status" class="status">Проверяю нативный OCR…</p>
+  </header>
+
+  <main>
+    <section>
+      <h2>Ключи API</h2>
+      <p class="hint">Ключи хранятся в связке ключей iOS и отправляются только API выбранного провайдера. Порядок в списке — приоритет: при лимите или ошибке перевод сам перейдёт к следующему ключу.</p>
+      <ul id="key-list" class="list"></ul>
+      <details id="add-key" open>
+        <summary>Добавить ключ</summary>
+        <label>Провайдер <select id="key-provider"></select></label>
+        <label>Модель <input id="key-model" type="text" list="model-list" autocomplete="off" autocapitalize="off" spellcheck="false"><datalist id="model-list"></datalist></label>
+        <label id="account-row" hidden>Cloudflare Account ID <input id="key-account" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="32 hex-символа"></label>
+        <label>Ключ <input id="key-value" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="вставьте ключ"></label>
+        <button id="key-add" type="button" class="primary">Добавить ключ</button>
+        <output id="key-status"></output>
+      </details>
+    </section>
+
+    <section>
+      <h2>Настройки перевода</h2>
+      <label>Язык источника
+        <select id="setting-language">
+          <option value="auto">Авто (определить по тексту)</option>
+          <option value="日本語">日本語 — японский</option>
+          <option value="한국어">한국어 — корейский</option>
+          <option value="中文">中文 — китайский</option>
+          <option value="English">English — английский</option>
+          <option value="Bahasa Indonesia">Bahasa Indonesia — индонезийский</option>
+          <option value="Español">Español — испанский</option>
+          <option value="Italiano">Italiano — итальянский</option>
+          <option value="Français">Français — французский</option>
+          <option value="Português">Português — португальский</option>
+          <option value="Deutsch">Deutsch — немецкий</option>
+          <option value="Other">Другой</option>
+        </select>
+      </label>
+      <label class="check"><input type="checkbox" id="setting-sfx"> Переводить звукоподражания и звуковые эффекты</label>
+      <button id="settings-save" type="button">Сохранить настройки</button>
+      <output id="settings-status"></output>
+    </section>
+
+    <section>
+      <h2>Память серий</h2>
+      <p class="hint">Имена, термины, род персонажей и пересказ глав копятся автоматически и подставляются в следующие главы — даже если вернуться к серии через недели.</p>
+      <ul id="memory-list" class="list"></ul>
+      <details id="memory-view" hidden>
+        <summary id="memory-title">Память серии</summary>
+        <pre id="memory-text"></pre>
+      </details>
+    </section>
+
+    <section class="help">
+      <h2>Как пользоваться</h2>
+      <ol>
+        <li>Откройте главу манги или новеллы в Safari.</li>
+        <li>Нажмите полупрозрачную кнопку с облачками у края экрана. Долгое нажатие открывает меню (остановить, показать оригинал, реплики без точной позиции).</li>
+        <li>Новые страницы при прокрутке переводятся по повторному нажатию кнопки.</li>
+      </ol>
+    </section>
+  </main>
+
+  <script src="popup.js"></script>
+</body>
+</html>

@@ -1,0 +1,11 @@
+{
+  "name": "manga-translator-web",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Safari Web Extension bundle for Manga Translator (iOS). No external dependencies.",
+  "scripts": {
+    "build": "node build.mjs",
+    "test": "node --test test/core.test.mjs test/background.test.mjs test/pages.test.mjs"
+  }
+}

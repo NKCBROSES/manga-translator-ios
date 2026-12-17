@@ -1,0 +1,146 @@
+// Pure geometry tests for the content-script OCR pipeline (no DOM needed).
+
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+import { planBands, mapBandLine, clusterFreeLines, joinLines, buildBlocks, dedupeBlocks } from '../src/content/pages.mjs';
+import { letteringBlocks } from '../src/content/lettering.mjs';
+import { findBubbles, enclosedInk, pointInPolygon } from '../src/content/bubbles.mjs';
+
+test('long webtoon strips are split into overlapping bands', () => {
+  const normal = planBands(800, 1200);
+  assert.equal(normal.length, 1);
+  assert.deepEqual(normal[0], { top: 0, bottom: 1200, from: 0, to: 1200 });
+  const tall = planBands(800, 16000);
+  assert.equal(tall.length, 7);
+  assert.equal(tall[0].top, 0);
+  assert.equal(tall[0].from, 0);
+  assert.equal(tall[tall.length - 1].bottom, 16000);
+  assert.equal(tall[tall.length - 1].to, 16000);
+  for (let i = 0; i < tall.length; i++) {
+    assert.ok(tall[i].from <= tall[i].top && tall[i].to >= tall[i].bottom);
+    if (i > 0) {
+      assert.equal(tall[i].top, tall[i - 1].bottom);
+      assert.ok(tall[i].from < tall[i].top, 'band has overlap with the previous one');
+    }
+  }
+});
+
+test('OCR lines map to page coordinates and keep true pixel orientation', () => {
+  const W = 800, H = 16000;
+  const bands = planBands(W, H);
+  const band = bands[0];
+  const span = band.to - band.from;
+
+  // Horizontal caption: 400 x 100 px on an 800 x 16000 strip.
+  const horizontal = mapBandLine(band, {
+    text: 'Hello', x: 0.2, y: (200 - band.from) / span, w: 400 / W, h: 100 / span, confidence: 0.9
+  }, H, W);
+  assert.ok(Math.abs(horizontal.y * H - 200) < 1e-6);
+  assert.ok(Math.abs(horizontal.h * H - 100) < 1e-6);
+  assert.equal(horizontal.vertical, false);
+
+  // Vertical CJK column: 40 x 400 px. On a tall strip its normalized h is tiny,
+  // yet in real pixels it is a vertical line.
+  const vertical = mapBandLine(band, {
+    text: '縦', x: 0.1, y: (300 - band.from) / span, w: 40 / W, h: 400 / span, confidence: 0.8
+  }, H, W);
+  assert.equal(vertical.vertical, true);
+
+  // A line whose center lies outside this band's core is ignored (it belongs to the next band).
+  const outside = mapBandLine(band, {
+    text: 'x', x: 0.1, y: (band.bottom + 80 - band.from) / span - 10 / span, w: 0.1, h: 20 / span
+  }, H, W);
+  assert.equal(outside, null);
+});
+
+test('OCR lines are grouped into bubble blocks and free caption clusters', () => {
+  const bubble = {
+    polygon: [[0.1, 0.1], [0.6, 0.1], [0.6, 0.3], [0.1, 0.3]],
+    bbox: { x: 0.1, y: 0.1, w: 0.5, h: 0.2 },
+    background: '#ffffff',
+    ink: { center: [0.35, 0.2], height: 0.07, runs: [[0.15, 0.15, 0.5, 0.2]] }
+  };
+  const jpBubble = {
+    polygon: [[0.1, 0.4], [0.7, 0.4], [0.7, 0.6], [0.1, 0.6]],
+    bbox: { x: 0.1, y: 0.4, w: 0.6, h: 0.2 },
+    background: '#ffffff',
+    ink: { center: [0.45, 0.5], height: 0.15, runs: [[0.2, 0.42, 0.6, 0.58]] }
+  };
+  const lines = [
+    { text: 'I thought you had', x: 0.15, y: 0.13, w: 0.3, h: 0.03, vertical: false },
+    { text: 'already gone.', x: 0.15, y: 0.18, w: 0.25, h: 0.03, vertical: false },
+    { text: 'MEANWHILE, FAR AWAY', x: 0.2, y: 0.62, w: 0.5, h: 0.025, vertical: false },
+    { text: 'in another place', x: 0.2, y: 0.65, w: 0.4, h: 0.025, vertical: false },
+    { text: 'A lonely caption', x: 0.2, y: 0.9, w: 0.4, h: 0.025, vertical: false },
+    // Vertical Japanese columns, right to left.
+    { text: 'おはよう', x: 0.5, y: 0.42, w: 0.04, h: 0.2, vertical: true },
+    { text: 'ございます', x: 0.44, y: 0.42, w: 0.04, h: 0.2, vertical: true }
+  ];
+  const blocks = buildBlocks(lines, [bubble, jpBubble]);
+  assert.equal(blocks.length, 4);
+  const english = blocks.find(block => block.bubble === bubble);
+  assert.equal(english.text, 'I thought you had already gone.');
+  assert.equal(english.vertical, false);
+  const japanese = blocks.find(block => block.bubble === jpBubble);
+  assert.equal(japanese.text, 'おはようございます');
+  assert.equal(japanese.vertical, true);
+  const free = blocks.filter(block => !block.bubble);
+  assert.deepEqual(free.map(block => block.text), ['MEANWHILE, FAR AWAY in another place', 'A lonely caption']);
+  assert.equal(free[0].lines.length, 2);
+  // Free blocks without a flat background are flagged later by sampleBackground().
+  assert.ok(free.every(block => block.textOnly === false && block.flat === false));
+
+  const deduped = dedupeBlocks([...blocks, { ...english, bubble: { ...bubble } }]);
+  assert.equal(deduped.length, 4);
+});
+
+test('line clustering respects gaps and column orientation', () => {
+  const lines = [
+    { text: 'one', x: 0.1, y: 0.10, w: 0.3, h: 0.03, vertical: false },
+    { text: 'two', x: 0.1, y: 0.14, w: 0.25, h: 0.03, vertical: false },
+    { text: 'far', x: 0.1, y: 0.50, w: 0.3, h: 0.03, vertical: false },
+    { text: '縦一', x: 0.79, y: 0.10, w: 0.03, h: 0.20, vertical: true },
+    { text: '縦二', x: 0.74, y: 0.10, w: 0.03, h: 0.20, vertical: true }
+  ];
+  const clusters = clusterFreeLines(lines);
+  assert.equal(clusters.length, 3);
+  const joined = clusters.map(cluster => joinLines(cluster, cluster[0].vertical)).sort();
+  assert.deepEqual(joined, ['far', 'one two', '縦一縦二']);
+});
+
+function blackPixel(data, W, x, y) {
+  const i = (y * W + x) * 4;
+  data[i] = 20; data[i + 1] = 20; data[i + 2] = 20;
+}
+
+function syntheticBalloonPage() {
+  // 320x240 white page with a closed dark balloon outline and three rows of letter-like bars.
+  const W = 320, H = 240;
+  const data = new Uint8ClampedArray(W * H * 4).fill(255);
+  const left = 70, right = 249, top = 70, bottom = 179;
+  for (let x = left; x <= right; x++) { blackPixel(data, W, x, top); blackPixel(data, W, x, bottom); }
+  for (let y = top; y <= bottom; y++) { blackPixel(data, W, left, y); blackPixel(data, W, right, y); }
+  for (let row = 0; row < 3; row++) {
+    for (let letter = 0; letter < 6; letter++) {
+      const x0 = 88 + letter * 18, y0 = 86 + row * 24;
+      for (let y = y0; y < y0 + 16; y++) for (let x = x0; x < x0 + 10; x++) blackPixel(data, W, x, y);
+    }
+  }
+  return { data, width: W, height: H };
+}
+
+test('detector port still finds a synthetic white balloon with dark lettering', () => {
+  const pixels = syntheticBalloonPage();
+  const blocks = letteringBlocks(pixels);
+  assert.ok(blocks.length >= 1, 'lettering blocks detected');
+  const block = blocks[0];
+  assert.ok(block.ink.runs.length >= 3, 'ink runs cover the text rows');
+  assert.equal(pointInPolygon(block.polygon, block.ink.center[0], block.ink.center[1]), true);
+  const bubbles = findBubbles(pixels);
+  assert.ok(Array.isArray(bubbles));
+  if (bubbles.length) {
+    const ink = enclosedInk(pixels, bubbles[0]);
+    assert.ok(ink && ink.runs.length > 0);
+  }
+});

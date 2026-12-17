@@ -1,0 +1,125 @@
+name: iOS build
+
+# Every push to main builds an unsigned IPA on a free macOS GitHub runner,
+# refreshes the rolling "latest-build" release and updates source.json.
+# SideStore / AltStore then show a one-tap Update for the installed app.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ios-build-main
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Build and test web extension
+        run: |
+          node web/build.mjs
+          node --test web/test/core.test.mjs web/test/background.test.mjs web/test/pages.test.mjs
+
+      - name: Compute build version
+        id: version
+        run: |
+          BASE=$(node -p "require('./web/package.json').version")
+          PREFIX=${BASE%.*}
+          VERSION="${PREFIX}.${GITHUB_RUN_NUMBER}"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Building Manga Translator $VERSION"
+
+      - name: Rebuild web extension with build version
+        env:
+          MT_VERSION: ${{ steps.version.outputs.version }}
+        run: node web/build.mjs
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Build unsigned app (Xcode)
+        run: |
+          xcodebuild \
+            -project MangaTranslator.xcodeproj \
+            -scheme MangaTranslator \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build/dd \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            MARKETING_VERSION=${{ steps.version.outputs.version }} \
+            CURRENT_PROJECT_VERSION=${{ github.run_number }} \
+            -quiet \
+            build
+          echo "Xcode build finished"
+
+      - name: Package unsigned IPA
+        run: |
+          set -e
+          APP="build/dd/Build/Products/Release-iphoneos/MangaTranslator.app"
+          test -d "$APP"
+          test -d "$APP/PlugIns/MangaTranslatorExtension.appex"
+          rm -rf build/Payload build/MangaTranslator.ipa
+          mkdir -p build/Payload
+          cp -R "$APP" build/Payload/MangaTranslator.app
+          (cd build && zip -qry MangaTranslator.ipa Payload)
+          ls -lh build/MangaTranslator.ipa
+
+      - name: Write SideStore/AltStore source.json
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          IPA: build/MangaTranslator.ipa
+          OUT: source.json
+        run: node scripts/make_source.mjs
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MangaTranslator-${{ steps.version.outputs.version }}
+          path: |
+            build/MangaTranslator.ipa
+            source.json
+          if-no-files-found: error
+
+      - name: Publish rolling GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          TAG="latest-build"
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --prerelease --title "Latest build" \
+              --notes "Rolling unsigned build for SideStore/AltStore. Install the source.json URL once in SideStore; updates appear automatically."
+          fi
+          gh release upload "$TAG" build/MangaTranslator.ipa source.json --clobber
+
+      - name: Commit updated source.json
+        if: github.ref == 'refs/heads/main'
+        run: |
+          set -e
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add source.json
+          if git diff --cached --quiet; then
+            echo "source.json unchanged"
+          else
+            git commit -m "chore: source.json for build ${{ steps.version.outputs.version }} [skip ci]"
+            git push origin HEAD:main
+          fi

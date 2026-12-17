@@ -1,0 +1,214 @@
+// Integration test for the generated background.js: runs the real bundle in a
+// Node VM with a mock browser API, mock Keychain/OCR native handler and fake
+// provider HTTP responses.
+
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { dirname, join } from 'node:path';
+import vm from 'node:vm';
+
+const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
+const backgroundSource = readFileSync(join(ROOT, '..', 'Extension', 'Resources', 'background.js'), 'utf8');
+
+function createSandbox() {
+  const storage = new Map();
+  const keychain = new Map();
+  const prompts = [];
+  let listener = null;
+  let fetchImpl = async () => new Response('{}', { status: 500 });
+
+  const native = async payload => {
+    switch (payload.type) {
+      case 'ping': return { ok: true, version: '0.1.0-test', platform: 'ios' };
+      case 'keychain.set': keychain.set(payload.account, payload.value); return { ok: true };
+      case 'keychain.get': return { value: keychain.has(payload.account) ? keychain.get(payload.account) : null };
+      case 'keychain.delete': keychain.delete(payload.account); return { ok: true };
+      case 'keychain.list': return { accounts: [...keychain.keys()] };
+      case 'ocr': return { lines: [{ text: 'Hello', confidence: 0.9, x: 0.1, y: 0.1, w: 0.2, h: 0.05 }], width: 800, height: 1000 };
+      default: return { error: 'unknown-message' };
+    }
+  };
+
+  const browser = {
+    storage: {
+      local: {
+        get: async keys => {
+          if (keys == null) return Object.fromEntries([...storage].map(([k, v]) => [k, structuredClone(v)]));
+          const list = Array.isArray(keys) ? keys : typeof keys === 'string' ? [keys] : Object.keys(keys);
+          const out = {};
+          for (const key of list) if (storage.has(key)) out[key] = structuredClone(storage.get(key));
+          return out;
+        },
+        set: async values => { for (const [k, v] of Object.entries(values)) storage.set(k, structuredClone(v)); },
+        remove: async key => { storage.delete(key); }
+      }
+    },
+    runtime: {
+      lastError: null,
+      getManifest: () => ({ version: '0.1.0' }),
+      onMessage: { addListener: fn => { listener = fn; } },
+      sendNativeMessage: (app, payload, callback) => { void app; native(payload).then(result => { if (callback) callback(result); }); }
+    }
+  };
+
+  const sandbox = {
+    browser, console, setTimeout, clearTimeout, AbortController, crypto: globalThis.crypto,
+    fetch: (url, options) => { prompts.push({ url, options }); return fetchImpl(url, options); }
+  };
+  vm.runInNewContext(backgroundSource, sandbox, { filename: 'background.js' });
+  assert.ok(listener, 'background registered an onMessage listener');
+
+  return {
+    storage, keychain, prompts,
+    setFetch(fn) { fetchImpl = fn; },
+    send(message) {
+      return new Promise((resolve, reject) => {
+        listener(message, {}, response => resolve(response));
+        setTimeout(() => reject(new Error('timeout waiting for background response to ' + message.type)), 4000);
+      }).then(response => {
+        // Values created inside the VM have foreign prototypes; clone to host realm.
+        const plain = response && typeof response === 'object' ? JSON.parse(JSON.stringify(response)) : response;
+        if (plain && plain.error) throw Object.assign(new Error(plain.error), { response: plain });
+        return plain;
+      });
+    }
+  };
+}
+
+function llmFetch(log) {
+  return async (url, options) => {
+    const body = JSON.parse(options.body);
+    const content = body.messages[0].content;
+    log.push(content);
+    const marker = 'БЛОКИ ДЛЯ ПЕРЕВОДА (JSON):\n';
+    if (!content.includes(marker)) {
+      return new Response(JSON.stringify({ choices: [{ message: { content: 'ok' }, finish_reason: 'stop' }] }), {
+        status: 200, headers: { 'content-type': 'application/json' }
+      });
+    }
+    const start = content.indexOf(marker) + marker.length;
+    const end = content.indexOf('\n\nФормат ответа', start);
+    const payload = JSON.parse(content.slice(start, end));
+    const response = {
+      translations: payload.blocks.map(block => ({ id: block.id, ru: 'ПЕРЕВОД: ' + block.text, kind: 'speech' })),
+      newNames: [{ source: 'Mira', ru: 'Мира', gender: 'f', note: 'героиня' }],
+      newTerms: [{ source: 'Qi', ru: 'ци', note: 'энергия' }],
+      styleNotes: 'Мира говорит на «ты».',
+      chapterSummary: 'Глава: ' + payload.blocks.length + ' реплик.',
+      overallSummary: 'Мира идёт вперёд.'
+    };
+    return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(response) }, finish_reason: 'stop' }] }), {
+      status: 200, headers: { 'content-type': 'application/json' }
+    });
+  };
+}
+
+test('background: boot, key lifecycle (secret stays in Keychain), settings', async () => {
+  const bg = createSandbox();
+  const boot = await bg.send({ type: 'mt-boot' });
+  assert.equal(boot.native.ok, true);
+  assert.deepEqual(boot.keys, []);
+  assert.equal(boot.providers.length, 5);
+
+  const added = await bg.send({ type: 'mt-key-add', provider: 'groq', model: 'openai/gpt-oss-120b', key: 'gsk_super_secret_key_123456' });
+  assert.match(added.id, /^groq-[a-f0-9]{8}$/);
+  assert.equal(bg.keychain.get('key:' + added.id), 'gsk_super_secret_key_123456');
+  // The secret must never be written into storage.local metadata.
+  assert.ok(!JSON.stringify([...bg.storage]).includes('gsk_super_secret_key_123456'));
+  assert.ok(!JSON.stringify([...bg.storage]).includes('super_secret'));
+
+  const afterAdd = await bg.send({ type: 'mt-boot' });
+  assert.equal(afterAdd.keys.length, 1);
+  assert.equal(afterAdd.keys[0].hasKey, true);
+  assert.equal(afterAdd.keys[0].providerName, 'Groq');
+
+  await assert.rejects(bg.send({ type: 'mt-key-add', provider: 'gemini', key: 'gsk_wrong_prefix_123456' }), /Groq/);
+  await assert.rejects(bg.send({ type: 'mt-key-add', provider: 'cloudflare', key: 'cf_key_without_account_1' }), /Account ID/);
+
+  await bg.send({ type: 'mt-settings-save', patch: { sourceLanguage: '日本語', sfx: true } });
+  const settings = await bg.send({ type: 'mt-settings-get' });
+  assert.deepEqual(settings.settings, { sourceLanguage: '日本語', sfx: true });
+
+  const removed = await bg.send({ type: 'mt-key-remove', id: added.id });
+  assert.equal(removed.ok, true);
+  assert.equal(bg.keychain.has('key:' + added.id), false);
+  const afterRemove = await bg.send({ type: 'mt-boot' });
+  assert.equal(afterRemove.keys.length, 0);
+});
+
+test('background: translation batch fills series memory and reuses it in later chapters', async () => {
+  const bg = createSandbox();
+  const log = [];
+  bg.setFetch(llmFetch(log));
+  const added = await bg.send({ type: 'mt-key-add', provider: 'groq', key: 'gsk_fake_key_for_tests_123456' });
+
+  const seriesKey = 'manga:example.org:demo-series';
+  const first = await bg.send({
+    type: 'mt-translate-batch', mode: 'manga', seriesKey, seriesTitle: 'Demo Series',
+    chapterUrl: 'https://example.org/manga/demo/chapter-1', chapterTitle: 'Chapter 1',
+    blocks: [{ id: '0:0', text: 'Hello.' }, { id: '0:1', text: 'Wait for me!' }], sourceLanguage: 'English'
+  });
+  assert.deepEqual(first.items.map(item => item.id), ['0:0', '0:1']);
+  assert.equal(first.items[0].ru, 'ПЕРЕВОД: Hello.');
+  assert.match(first.route, /Groq/);
+  assert.equal(first.memory.names, 1);
+  assert.equal(first.memory.terms, 1);
+  assert.equal(first.memory.chapters, 1);
+
+  const stored = bg.storage.get('mt-memory:' + seriesKey);
+  assert.equal(stored.names[0].ru, 'Мира');
+  assert.equal(stored.chapters[0].title, 'Chapter 1');
+
+  // Second chapter: prompt must include the saved glossary and the previous chapter summary.
+  const second = await bg.send({
+    type: 'mt-translate-batch', mode: 'manga', seriesKey, seriesTitle: 'Demo Series',
+    chapterUrl: 'https://example.org/manga/demo/chapter-2', chapterTitle: 'Chapter 2',
+    blocks: [{ id: '0:0', text: 'Mira, look out!' }], sourceLanguage: 'English'
+  });
+  assert.equal(second.items.length, 1);
+  const secondPrompt = log.at(-1);
+  assert.match(secondPrompt, /ПАМЯТЬ СЕРИИ «Demo Series»/);
+  assert.match(secondPrompt, /Mira → Мира \[жен\.\]/);
+  assert.match(secondPrompt, /Qi → ци/);
+  assert.match(secondPrompt, /ПРЕДЫДУЩИЕ ГЛАВЫ/);
+  assert.match(secondPrompt, /Глава: 2 реплик\./);
+  assert.match(secondPrompt, /ОБЩИЙ ПЕРЕСКАЗ СЮЖЕТА/);
+  const stored2 = bg.storage.get('mt-memory:' + seriesKey);
+  assert.equal(stored2.chapters.length, 2);
+  assert.equal(stored2.names.length, 1, 'same name is not duplicated');
+
+  // Memory listing / viewing / deletion.
+  const list = await bg.send({ type: 'mt-memory-list' });
+  assert.equal(list.memories.length, 1);
+  assert.equal(list.memories[0].seriesTitle, 'Demo Series');
+  const got = await bg.send({ type: 'mt-memory-get', key: seriesKey });
+  assert.match(got.prompt, /Mira → Мира/);
+  await bg.send({ type: 'mt-memory-delete', key: seriesKey });
+  const empty = await bg.send({ type: 'mt-memory-list' });
+  assert.equal(empty.memories.length, 0);
+
+  // Key test uses the stored Keychain key.
+  const tested = await bg.send({ type: 'mt-key-test', id: added.id });
+  assert.equal(tested.ok, true);
+});
+
+test('background: errors are reported clearly (no keys, auth failure, native OCR)', async () => {
+  const bg = createSandbox();
+  await assert.rejects(bg.send({
+    type: 'mt-translate-batch', mode: 'manga', seriesKey: 'manga:example.org:x', blocks: [{ id: '0:0', text: 'Hi' }]
+  }), /API-ключ/);
+
+  await bg.send({ type: 'mt-key-add', provider: 'groq', key: 'gsk_fake_key_for_tests_123456' });
+  bg.setFetch(async () => new Response(JSON.stringify({ error: { message: 'Invalid API Key' } }), { status: 401 }));
+  await assert.rejects(bg.send({
+    type: 'mt-translate-batch', mode: 'manga', seriesKey: 'manga:example.org:x', blocks: [{ id: '0:0', text: 'Hi' }]
+  }), /отклонён/);
+
+  const ocr = await bg.send({ type: 'mt-ocr', image: 'aGVsbG8=', languages: [] });
+  assert.equal(ocr.lines.length, 1);
+  assert.equal(ocr.lines[0].text, 'Hello');
+  await assert.rejects(bg.send({ type: 'mt-ocr', image: '', languages: [] }), /Пустое изображение/);
+  await assert.rejects(bg.send({ type: 'mt-unknown' }), /Неизвестный запрос/);
+});
