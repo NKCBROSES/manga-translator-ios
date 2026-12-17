@@ -142,6 +142,33 @@ test('memory merges names, keeps existing canon and does not drift', () => {
   assert.match(prompt, /ОБЩИЙ ПЕРЕСКАЗ/);
   assert.match(prompt, /ПРЕДЫДУЩИЕ ГЛАВЫ/);
   assert.ok(memoryForPrompt(third, 80).length <= 80);
+  assert.equal(third.canonLog.length, 0);
+
+  // Plot twist / reveal: explicit canonUpdates overwrite the stored canon and are logged.
+  const revealed = mergeMemory(third, {
+    canonUpdates: [
+      { kind: 'name', source: 'Yoo Jinho', ru: 'Ю Джин-Хо', gender: 'm', note: 'друг Джин-у', reason: 'уточнение транслитерации' },
+      { kind: 'term', source: '각성', ru: 'пробуждение силы', note: 'пробуждение', reason: 'уточнение термина' }
+    ]
+  }, null, 4000);
+  assert.equal(revealed.names.find(n => n.source === 'Yoo Jinho').ru, 'Ю Джин-Хо');
+  assert.equal(revealed.terms.find(t => t.source === '각성').ru, 'пробуждение силы');
+  assert.equal(revealed.canonLog.length, 2);
+  assert.deepEqual(
+    revealed.canonLog.map(entry => [entry.source, entry.from, entry.to]),
+    [['Yoo Jinho', 'Ю Джин-хо', 'Ю Джин-Хо'], ['각성', 'пробуждение', 'пробуждение силы']]
+  );
+  assert.match(memoryForPrompt(revealed), /Yoo Jinho → Ю Джин-Хо \[муж\.\] — друг Джин-у/);
+  // Canon log survives normalization and unchanged canonUpdates are no-ops.
+  const again = mergeMemory(normalizeMemory(revealed), {
+    canonUpdates: [{ kind: 'name', source: 'Yoo Jinho', ru: 'Ю Джин-Хо' }]
+  }, null, 5000);
+  assert.equal(again.canonLog.length, 2);
+  assert.equal(again.names.find(n => n.source === 'Yoo Jinho').ru, 'Ю Джин-Хо');
+  // A reveal may add a canon entry directly.
+  const extra = mergeMemory(again, { canonUpdates: [{ kind: 'term', source: 'Monarch', ru: 'Монарх', note: 'титул' }] }, null, 6000);
+  assert.equal(extra.terms.find(t => t.source === 'Monarch').ru, 'Монарх');
+  assert.equal(extra.canonLog.length, 3);
 
   assert.equal(mergeEntries([{ source: 'A B', ru: 'А Б' }], [{ source: 'a-b', ru: 'Другое' }], 10).length, 1);
   const cleaned = normalizeMemory({ names: [{ source: '', ru: 'x' }, { source: 'x', ru: 'y' }], chapters: 'oops' });
@@ -160,6 +187,7 @@ test('prompt construction, chunking and response validation', () => {
   assert.match(prompt, /Мира \[жен\.\]/);
   assert.match(prompt, /I thought you had already gone\./);
   assert.match(prompt, /"id":"0:1"/);
+  assert.match(prompt, /canonUpdates/);
   assert.ok(maxTokens >= 700 && maxTokens <= 8192);
 
   const many = Array.from({ length: 9 }, (_, i) => ({ id: String(i), text: 'x'.repeat(300) }));
@@ -176,6 +204,7 @@ test('prompt construction, chunking and response validation', () => {
     ],
     newNames: [{ source: 'Ivan', ru: 'Иван', gender: 'm' }],
     newTerms: [],
+    canonUpdates: [{ kind: 'name', source: 'Ivan', ru: 'Иван Петрович', gender: 'm', reason: 'назвал полное имя' }],
     styleNotes: 'Мира — на «ты».',
     chapterSummary: 'Мира и Иван в комнате.',
     overallSummary: 'Мира ищет свет.'
@@ -186,6 +215,8 @@ test('prompt construction, chunking and response validation', () => {
   assert.equal(parsed.items[1].kind, 'speech');
   assert.equal(parsed.missing.length, 0);
   assert.equal(parsed.update.newNames[0].ru, 'Иван');
+  assert.equal(parsed.update.canonUpdates.length, 1);
+  assert.equal(parsed.update.canonUpdates[0].ru, 'Иван Петрович');
   assert.equal(parsed.update.chapterSummary, 'Мира и Иван в комнате.');
 
   const partial = parseTranslationResponse(JSON.stringify({ translations: [{ id: '0:0', ru: 'Один.', kind: 'speech' }] }), blocks);

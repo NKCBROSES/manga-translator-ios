@@ -30,9 +30,29 @@ export function emptyMemory(seriesTitle = '') {
     chapters: [],
     names: [],
     terms: [],
+    canonLog: [],
     createdAt: now,
     updatedAt: now
   };
+}
+
+function sanitizeCanonLog(list) {
+  const out = [];
+  for (const raw of Array.isArray(list) ? list : []) {
+    if (!raw || typeof raw !== 'object') continue;
+    const source = typeof raw.source === 'string' ? raw.source.trim().slice(0, 120) : '';
+    const to = typeof raw.to === 'string' ? raw.to.trim().slice(0, 160) : '';
+    if (!source) continue;
+    out.push({
+      at: Number(raw.at) || Date.now(),
+      kind: raw.kind === 'term' ? 'term' : 'name',
+      source,
+      from: typeof raw.from === 'string' ? raw.from.trim().slice(0, 160) : '',
+      to,
+      reason: typeof raw.reason === 'string' ? raw.reason.trim().slice(0, 300) : ''
+    });
+  }
+  return out.slice(-80);
 }
 
 function sanitizeEntry(entry) {
@@ -79,6 +99,7 @@ export function normalizeMemory(raw, fallbackTitle = '') {
     chapters: chapters.slice(-MEMORY_LIMITS.chapters),
     names: sanitizeList(raw.names, MEMORY_LIMITS.names),
     terms: sanitizeList(raw.terms, MEMORY_LIMITS.terms),
+    canonLog: sanitizeCanonLog(raw.canonLog),
     createdAt: Number(raw.createdAt) || base.createdAt,
     updatedAt: Number(raw.updatedAt) || base.updatedAt
   };
@@ -108,12 +129,65 @@ export function mergeEntries(existing, incoming, limit) {
   return result;
 }
 
+/**
+ * Plot twists and reveals sometimes change the canon itself: a true name, a
+ * newly revealed or changed gender, a renamed skill, or a confirmed mistake in
+ * an earlier translation. The model reports those explicitly in canonUpdates;
+ * unlike newNames/newTerms, these entries DO replace the stored translation
+ * and every change is kept in canonLog so nothing silently drifts.
+ */
+export function applyCanonUpdates(names, terms, updates, now) {
+  const nextNames = names.map(entry => ({ ...entry }));
+  const nextTerms = terms.map(entry => ({ ...entry }));
+  const log = [];
+  for (const raw of Array.isArray(updates) ? updates : []) {
+    if (!raw || typeof raw !== 'object') continue;
+    const source = typeof raw.source === 'string' ? raw.source.trim() : '';
+    const key = normKey(source);
+    if (!key) continue;
+    const kind = raw.kind === 'term' ? 'term' : 'name';
+    const list = kind === 'term' ? nextTerms : nextNames;
+    const limit = kind === 'term' ? MEMORY_LIMITS.terms : MEMORY_LIMITS.names;
+    const index = list.findIndex(entry => normKey(entry.source) === key);
+    const reason = typeof raw.reason === 'string' ? raw.reason.trim().slice(0, 300) : '';
+    const candidate = sanitizeEntry({
+      source,
+      ru: typeof raw.ru === 'string' && raw.ru.trim() ? raw.ru : (index >= 0 ? list[index].ru : ''),
+      gender: raw.gender,
+      note: raw.note
+    });
+    if (!candidate) continue;
+    if (index >= 0) {
+      const current = list[index];
+      const genderChanged = candidate.gender && candidate.gender !== current.gender;
+      const noteChanged = candidate.note && candidate.note !== current.note;
+      if (candidate.ru === current.ru && !genderChanged && !noteChanged) continue;
+      log.push({ at: now, kind, source: current.source, from: current.ru, to: candidate.ru, reason });
+      list[index] = {
+        ...current,
+        ru: candidate.ru,
+        ...(candidate.gender ? { gender: candidate.gender } : {}),
+        ...(candidate.note ? { note: candidate.note } : {})
+      };
+    } else if (candidate.ru && list.length < limit) {
+      // A reveal may introduce a canon entry before the model lists it as new.
+      list.push(candidate);
+      log.push({ at: now, kind, source: candidate.source, from: '', to: candidate.ru, reason: reason || 'добавлено при уточнении канона' });
+    }
+  }
+  return { names: nextNames, terms: nextTerms, log };
+}
+
 export function mergeMemory(memory, update, chapter = null, now = Date.now()) {
   const base = normalizeMemory(memory, memory && memory.seriesTitle ? memory.seriesTitle : '');
+  const mergedNames = mergeEntries(base.names, update && update.newNames, MEMORY_LIMITS.names);
+  const mergedTerms = mergeEntries(base.terms, update && update.newTerms, MEMORY_LIMITS.terms);
+  const canon = applyCanonUpdates(mergedNames, mergedTerms, update && update.canonUpdates, now);
   const next = {
     ...base,
-    names: mergeEntries(base.names, update && update.newNames, MEMORY_LIMITS.names),
-    terms: mergeEntries(base.terms, update && update.newTerms, MEMORY_LIMITS.terms),
+    names: canon.names,
+    terms: canon.terms,
+    canonLog: [...base.canonLog, ...canon.log].slice(-80),
     updatedAt: now
   };
   if (update && typeof update.styleNotes === 'string' && update.styleNotes.trim()) {
