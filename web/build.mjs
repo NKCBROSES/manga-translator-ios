@@ -80,7 +80,15 @@ const manifest = {
   description: 'Перевод манги и новелл на русский: OCR на устройстве и ИИ-перевод с памятью серии.',
   permissions: ['storage', 'nativeMessaging'],
   host_permissions: ['https://*/*'],
-  background: { service_worker: 'background.js' },
+  // Safari on iOS unloads MV3 service workers aggressively. A non-persistent
+  // background page (scripts + persistent:false) is the Safari-recommended
+  // option on iOS; service_worker stays for compatibility.
+  background: {
+    service_worker: 'background.js',
+    scripts: ['background.js'],
+    persistent: false,
+    preferred_environment: 'scripts'
+  },
   action: {
     default_title: 'Переводчик манги',
     default_popup: 'popup.html',

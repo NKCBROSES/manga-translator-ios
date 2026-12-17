@@ -12,7 +12,12 @@
     "https://*/*"
   ],
   "background": {
-    "service_worker": "background.js"
+    "service_worker": "background.js",
+    "scripts": [
+      "background.js"
+    ],
+    "persistent": false,
+    "preferred_environment": "scripts"
   },
   "action": {
     "default_title": "Переводчик манги",

@@ -97,12 +97,14 @@ export function planBands(width, height) {
 
 function captureOcrBand(sourceEl, band, W, H) {
   const span = band.to - band.from;
+  // Keep the native message compact: Safari's native bridge slows down or
+  // stalls on multi-megabyte payloads.
   let outW = W;
-  if (outW < 900) outW = Math.min(1200, Math.round(outW * 1.5));
-  outW = Math.min(outW, 1600);
+  if (outW < 900) outW = Math.min(1100, Math.round(outW * 1.35));
+  outW = Math.min(outW, 1200);
   let outH = Math.max(1, Math.round(span * outW / W));
-  if (outH > 3600) {
-    outW = Math.max(480, Math.floor(outW * 3600 / outH));
+  if (outH > 2600) {
+    outW = Math.max(480, Math.floor(outW * 2600 / outH));
     outH = Math.max(1, Math.round(span * outW / W));
   }
   const canvas = document.createElement('canvas');
@@ -112,7 +114,7 @@ function captureOcrBand(sourceEl, band, W, H) {
   ctx.imageSmoothingQuality = 'high';
   ctx.drawImage(sourceEl, 0, band.from, W, span, 0, 0, outW, outH);
   let dataUrl;
-  try { dataUrl = canvas.toDataURL('image/jpeg', 0.86); }
+  try { dataUrl = canvas.toDataURL('image/jpeg', 0.82); }
   finally { canvas.width = canvas.height = 1; }
   const comma = dataUrl.indexOf(',');
   return { base64: comma >= 0 ? dataUrl.slice(comma + 1) : dataUrl, outW, outH };
@@ -424,11 +426,15 @@ async function prepareMangaPage(img, index) {
       throw Object.assign(new Error('Пропорции файла отличаются от картинки на странице.'), { code: 'reader-image' });
     }
     const bands = planBands(W, H);
+    traceDiag('Подготовка стр. ' + (index + 1) + ': ' + W + '×' + H + ', полос ' + bands.length + (clean.element === img ? ' (прямое чтение)' : ' (через загрузку)'));
     const lines = [];
-    for (const band of bands) {
+    for (const [bandIndex, band] of bands.entries()) {
+      const ocrStarted = performance.now();
       const { base64 } = captureOcrBand(clean.element, band, W, H);
-      const response = await sendMessage({ type: 'mt-ocr', image: base64, languages: [] });
-      for (const line of (response && response.lines) || []) {
+      const response = await sendMessage({ type: 'mt-ocr', image: base64, languages: [] }, 30_000);
+      const found = Array.isArray(response && response.lines) ? response.lines : [];
+      traceDiag('OCR ' + (bandIndex + 1) + '/' + bands.length + ': ' + Math.round(performance.now() - ocrStarted) + ' мс, ' + Math.round(base64.length / 1024) + ' КБ, строк ' + found.length);
+      for (const line of found) {
         if (!line || typeof line.text !== 'string' || !line.text.trim()) continue;
         const mapped = mapBandLine(band, line, H, W);
         if (mapped) lines.push(mapped);
@@ -437,6 +443,7 @@ async function prepareMangaPage(img, index) {
     const bubbles = analyzePageBubbles(clean.element, W, H, bands);
     let blocks = buildBlocks(lines, bubbles);
     blocks = dedupeBlocks(blocks);
+    traceDiag('Стр. ' + (index + 1) + ': облачков ' + bubbles.length + ', блоков ' + blocks.length + ', строк ' + lines.length);
     for (const block of blocks) {
       if (block.bubble) continue;
       const info = sampleBackground(clean.element, W, H, block.bbox);

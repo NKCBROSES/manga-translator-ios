@@ -8,9 +8,14 @@ let menu = null;
 let pageMode = null;
 let busy = false;
 let currentAbort = null;
-let processed = new WeakMap();       // img -> { src, at, placed, unplaced, error? }
+let processed = new Map();           // img -> { src, at, placed, unplaced, error? }
 let unplacedItems = [];              // [{ ru, source, kind, page }]
 let novelRecords = [];               // [{ el, original, id }]
+let autoFollow = false;              // continue translating pages loaded while scrolling
+let followTimer = 0;
+let lastChapterHref = '';
+const diagStart = performance.now();
+const diagLines = [];
 let positionPrefs = { side: 'right', y: 0.62 };
 let drag = null;
 let pressTimer = 0;
@@ -24,13 +29,27 @@ function ui(id) {
   return shadow ? shadow.getElementById(id) : null;
 }
 
-function sendMessage(message) {
-  // Works with both promise-based and callback-based runtime.sendMessage.
+function traceDiag(text) {
+  const line = '+' + ((performance.now() - diagStart) / 1000).toFixed(1) + ' с  ' + text;
+  diagLines.push(line);
+  if (diagLines.length > 80) diagLines.splice(5, 1);
+  const box = ui('mt-diag-text');
+  if (box) box.textContent = diagLines.join('\n');
+}
+
+function sendMessage(message, timeoutMs = 60_000) {
+  // Works with both promise-based and callback-based runtime.sendMessage and
+  // never waits forever if the background worker stopped responding.
   return new Promise((resolve, reject) => {
     let settled = false;
+    const timer = setTimeout(() => fail(Object.assign(
+      new Error('Фоновая часть расширения не ответила за ' + Math.round(timeoutMs / 1000) + ' с.'),
+      { code: 'timeout' }
+    )), timeoutMs);
     const finish = response => {
       if (settled) return;
       settled = true;
+      clearTimeout(timer);
       if (response && response.error) {
         reject(Object.assign(new Error(response.error), {
           code: response.code, status: response.status, retryAt: response.retryAt
@@ -40,6 +59,7 @@ function sendMessage(message) {
     const fail = error => {
       if (settled) return;
       settled = true;
+      clearTimeout(timer);
       reject(Object.assign(new Error((error && error.message) || 'Расширение недоступно.'), { code: 'disconnected' }));
     };
     try {
@@ -218,8 +238,19 @@ function addUnplaced(item, pageNumber) {
 }
 
 async function translateManga(job, options = {}) {
+  const auto = Boolean(options.auto);
+  if (!auto && !options.single) {
+    // A manual tap retries pages that previously failed and cleans up detached nodes.
+    for (const [img, record] of [...processed]) {
+      if (!img.isConnected) processed.delete(img);
+      else if (record && record.error) processed.delete(img);
+    }
+  }
   const all = comicImages(true);
-  if (!all.length) throw new Error('На этой странице не найдены изображения манги.');
+  if (!all.length) {
+    if (auto) return;
+    throw new Error('На этой странице не найдены изображения манги.');
+  }
   let candidates;
   if (options.single) {
     const current = currentMangaImage();
@@ -227,8 +258,12 @@ async function translateManga(job, options = {}) {
     candidates = [current];
   } else {
     const current = currentMangaImage();
-    const start = current ? Math.max(0, all.indexOf(current)) : 0;
-    candidates = current ? [...all.slice(start), ...all.slice(0, start)] : all;
+    if (auto || !current) {
+      candidates = all.filter(img => img.isConnected && img.naturalWidth > 0 && processed.get(img)?.src !== (img.currentSrc || img.src));
+    } else {
+      const start = Math.max(0, all.indexOf(current));
+      candidates = [...all.slice(start), ...all.slice(0, start)];
+    }
   }
   const pending = candidates.filter(img => {
     if (!img.isConnected || !img.naturalWidth) return false;
@@ -236,10 +271,14 @@ async function translateManga(job, options = {}) {
     return processed.get(img)?.src !== src;
   });
   if (!pending.length) {
-    notify('Все загруженные страницы уже переведены. Пролистайте дальше, дождитесь загрузки и нажмите кнопку ещё раз.', 4500);
+    if (auto) return;
+    const unloaded = all.some(img => img.isConnected && !img.naturalWidth);
+    notify(unloaded ? 'Видимые страницы переведены. Листайте дальше — новые страницы переведутся автоматически.' : 'Все страницы главы переведены.', 4500);
+    if (!options.single && !autoFollow) startFollowing();
     return;
   }
   const total = pending.length;
+  traceDiag('Старт перевода: загружено страниц ' + total + ' из ' + all.length + (auto ? ' (авто)' : ''));
   let done = 0, failed = 0;
   const seriesKey = seriesKeyFor({ domain: DOMAIN, pathname: location.pathname, title: document.title, mode: 'manga' });
   const seriesTitle = comicSeriesTitle(document.title) || document.title || DOMAIN;
@@ -258,11 +297,13 @@ async function translateManga(job, options = {}) {
       try {
         const page = await prepareMangaPage(img, gi);
         page.blockPrefix = (cursor + gi) + ':';
+        page.displayNumber = cursor + gi + 1;
         prepared.push(page);
       } catch (error) {
         failed++;
-        processed.set(img, { src, at: Date.now(), placed: 0, unplaced: 0, error: error.message || String(error) });
-        notify('Страница ' + (cursor + gi + 1) + ' пропущена: ' + ((error && error.message) || 'ошибка'), 3000);
+        processed.set(img, { src, at: Date.now(), error: error.message || String(error) });
+        traceDiag('Стр. ' + (cursor + gi + 1) + ': ошибка подготовки · ' + (error.message || error));
+        notify('Страница ' + (cursor + gi + 1) + ' пропущена: ' + ((error && error.message) || 'ошибка'), 3500);
       }
     }
     if (!prepared.length) continue;
@@ -277,15 +318,23 @@ async function translateManga(job, options = {}) {
     let route = '';
     if (blocks.length) {
       notify('Перевод главы · ' + done + ' из ' + total + ' · перевожу текст (' + blocks.length + ' фрагм.)…', 0);
+      const started = performance.now();
       try {
         const response = await sendMessage({
           type: 'mt-translate-batch', mode: 'manga', seriesKey, seriesTitle,
           chapterUrl: location.href, chapterTitle, blocks, sourceLanguage: settings.sourceLanguage
-        });
+        }, 150_000);
         for (const item of response.items || []) translations.set(item.id, item);
         route = response.route || '';
+        traceDiag('Текст: ' + blocks.length + ' фрагм. → ' + (response.items || []).length + ' переводов за ' + Math.round(performance.now() - started) + ' мс · ' + (route || '?'));
       } catch (error) {
+        for (const page of prepared) {
+          failed++;
+          processed.set(page.img, { src: page.source, at: Date.now(), error: 'translate' });
+        }
+        traceDiag('Текст: ошибка за ' + Math.round(performance.now() - started) + ' мс · ' + ((error && error.message) || error));
         notify(((error && error.message) || 'Ошибка перевода') + ' Страницы можно повторить нажатием кнопки.', 6500);
+        if (auto) stopFollowing();
         continue;
       }
     }
@@ -302,9 +351,13 @@ async function translateManga(job, options = {}) {
       let result = { placed: 0, unplaced: [] };
       if (items.length) {
         try { result = renderPageOverlay(page, items, { sfx: settings.sfx }); }
-        catch (error) { result = { placed: 0, unplaced: items }; }
+        catch (error) {
+          traceDiag('Вёрстка: ошибка · ' + (error.message || error));
+          result = { placed: 0, unplaced: items };
+        }
       }
-      for (const item of result.unplaced || []) addUnplaced(item, page.index + 1);
+      for (const item of result.unplaced || []) addUnplaced(item, page.displayNumber);
+      traceDiag('Стр. ' + page.displayNumber + ': размещено ' + result.placed + ' из ' + items.length + ' · в меню ' + (result.unplaced || []).length);
       processed.set(page.img, { src: page.source, at: Date.now(), placed: result.placed, unplaced: (result.unplaced || []).length });
       done++;
     }
@@ -313,7 +366,44 @@ async function translateManga(job, options = {}) {
   if (job.aborted) return;
   if (!done && failed) throw new Error('Не удалось перевести страницы. Проверьте настройки и попробуйте ещё раз.');
   const unplacedCount = unplacedItems.length;
-  notify('Готово: ' + done + ' из ' + total + ' страниц' + (unplacedCount ? ' · реплик в меню: ' + unplacedCount : '') + '. Новые страницы при прокрутке — нажмите кнопку ещё раз.', 7000);
+  if (auto) {
+    if (done) notify('Перевод главы · ' + done + ' из ' + total + (unplacedCount ? ' · реплик в меню: ' + unplacedCount : ''), 3500);
+  } else {
+    notify('Готово: ' + done + ' из ' + total + ' страниц' + (unplacedCount ? ' · реплик в меню: ' + unplacedCount : '') + '. Листайте дальше — новые страницы переведу сам.', 7000);
+    if (!options.single) startFollowing();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Auto-follow: while the reader scrolls, lazy-loaded pages are translated
+// automatically without another tap.
+
+function startFollowing() {
+  autoFollow = true;
+  lastChapterHref = location.href;
+  clearInterval(followTimer);
+  followTimer = setInterval(followTick, 1500);
+  traceDiag('Авто-перевод включён');
+}
+
+function stopFollowing() {
+  if (followTimer) clearInterval(followTimer);
+  followTimer = 0;
+  autoFollow = false;
+}
+
+function followTick() {
+  if (!autoFollow) return;
+  if (location.href !== lastChapterHref) { stopFollowing(); return; }
+  if (busy || !menu || !menu.hidden) return;
+  if (pageMode !== 'manga') {
+    pageMode = detectPageMode();
+    if (pageMode !== 'manga') return;
+  }
+  const freshlyLoaded = comicImages(false).some(img =>
+    img.isConnected && img.naturalWidth > 0 && processed.get(img)?.src !== (img.currentSrc || img.src));
+  if (!freshlyLoaded) return;
+  startTranslation({ auto: true }).catch(error => traceDiag('Авто-перевод: ' + ((error && error.message) || error)));
 }
 
 // ---------------------------------------------------------------------------
@@ -393,10 +483,11 @@ async function translateNovel(job) {
 // Actions
 
 function showOriginal() {
+  stopFollowing();
   if (currentAbort) currentAbort.aborted = true;
   clearAllOverlays();
   restoreNovel();
-  processed = new WeakMap();
+  processed = new Map();
   unplacedItems = [];
   closeMenu();
   notify('Показан оригинал.', 2500);
@@ -405,7 +496,7 @@ function showOriginal() {
 async function startTranslation(options = {}) {
   if (busy) return;
   try {
-    const response = await sendMessage({ type: 'mt-settings-get' });
+    const response = await sendMessage({ type: 'mt-settings-get' }, 10_000);
     if (response && response.settings) settings = response.settings;
   } catch (error) {
     notify('Расширение недоступно: ' + ((error && error.message) || 'нет связи'), 5000);
@@ -413,7 +504,7 @@ async function startTranslation(options = {}) {
   }
   pageMode = detectPageMode();
   if (!pageMode) {
-    notify('Глава не найдена. Откройте страницу главы манги или новеллы.', 4000);
+    if (!options.auto) notify('Глава не найдена. Откройте страницу главы манги или новеллы.', 4000);
     return;
   }
   const job = { aborted: false };
@@ -435,6 +526,7 @@ async function startTranslation(options = {}) {
 }
 
 function stopTranslation() {
+  stopFollowing();
   if (currentAbort) currentAbort.aborted = true;
   notify('Останавливаю после текущего запроса…', 3000);
   closeMenu();
@@ -444,6 +536,7 @@ function stopTranslation() {
 // Detection refresh
 
 function refreshMode() {
+  for (const img of processed.keys()) if (!img.isConnected) processed.delete(img);
   pageMode = detectPageMode();
   const supported = pageSupported() && !isRussianPage();
   if (!button) return;
@@ -459,6 +552,35 @@ function refreshMode() {
 function scheduleDetect() {
   if (detectTimer) return;
   detectTimer = setTimeout(() => { detectTimer = 0; refreshMode(); }, 250);
+}
+
+/** Self-test of the native pipeline: renders a small image with text and asks Vision to read it. */
+async function testNativeOcr() {
+  const status = ui('mt-menu-status');
+  try {
+    if (status) status.textContent = 'Проверяю OCR на устройстве…';
+    const canvas = document.createElement('canvas');
+    canvas.width = 360; canvas.height = 140;
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = '#ffffff'; ctx.fillRect(0, 0, 360, 140);
+    ctx.fillStyle = '#000000'; ctx.font = 'bold 44px Arial';
+    ctx.fillText('HELLO 123', 34, 90);
+    const dataUrl = canvas.toDataURL('image/jpeg', 0.9);
+    canvas.width = canvas.height = 1;
+    const started = performance.now();
+    const response = await sendMessage({ type: 'mt-ocr', image: dataUrl.split(',')[1], languages: [] }, 25_000);
+    const ms = Math.round(performance.now() - started);
+    const text = (response.lines || []).map(line => line.text).join(' ');
+    const message = 'OCR: OK за ' + ms + ' мс · строк ' + (response.lines || []).length + ' · «' + text.slice(0, 40) + '»';
+    traceDiag('Тест OCR: ' + message);
+    if (status) status.textContent = message;
+    notify(message, 4500);
+  } catch (error) {
+    const message = 'OCR: ошибка · ' + ((error && error.message) || error);
+    traceDiag('Тест OCR: ' + message);
+    if (status) status.textContent = message;
+    notify(message, 6000);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -503,6 +625,8 @@ function buildUi() {
     #mt-menu details > :not(summary) { margin-top: 8px; }
     #mt-unplaced-list { white-space: pre-wrap; overflow-wrap: anywhere; color: #cbd7ec; }
     #mt-menu small { color: #8ea0b8; font-weight: 400; }
+    #mt-diag-text { white-space: pre-wrap; overflow-wrap: anywhere; font: 11px/1.4 ui-monospace, Menlo, monospace; color: #cbd7ec; max-height: 200px; overflow: auto; margin: 0; -webkit-user-select: text; user-select: text; }
+    #mt-menu summary { cursor: pointer; }
   </style>
   <button id="mt-button" type="button" aria-label="Перевести страницу" aria-controls="mt-menu" aria-expanded="false" hidden>
     <span class="mt-icon" aria-hidden="true"><span class="mt-back"></span><span class="mt-front"></span><i class="mt-spark"></i></span>
@@ -513,6 +637,8 @@ function buildUi() {
     <details id="mt-unplaced" hidden><summary>Реплики без точной позиции</summary><div id="mt-unplaced-list"></div></details>
     <button id="mt-single" type="button" hidden>Перевести текущую страницу</button>
     <button id="mt-stop" type="button" hidden>Остановить перевод</button>
+    <button id="mt-test-ocr" type="button">Проверить OCR на устройстве</button>
+    <details id="mt-diag"><summary>Диагностика</summary><pre id="mt-diag-text"></pre></details>
     <button id="mt-original" type="button">Показать оригинал</button>
     <button id="mt-close" type="button">Закрыть</button>
   </section>
@@ -525,21 +651,28 @@ function buildUi() {
   ui('mt-stop').addEventListener('click', event => { if (event.isTrusted) stopTranslation(); });
   ui('mt-original').addEventListener('click', event => { if (event.isTrusted) showOriginal(); });
   ui('mt-close').addEventListener('click', event => { if (event.isTrusted) closeMenu(); });
+  ui('mt-test-ocr').addEventListener('click', event => { if (event.isTrusted) testNativeOcr(); });
 }
 
 async function initContent() {
   buildUi();
+  traceDiag('Страница ' + DOMAIN + ' · расширение ' + ((browser.runtime.getManifest && browser.runtime.getManifest().version) || '?'));
+  const started = performance.now();
   try {
-    const response = await sendMessage({ type: 'mt-settings-get' });
+    const response = await sendMessage({ type: 'mt-settings-get' }, 10_000);
     if (response && response.settings) settings = response.settings;
-  } catch { /* background may still be waking up */ }
+    traceDiag('Настройки получены за ' + Math.round(performance.now() - started) + ' мс');
+  } catch (error) { traceDiag('Настройки: ошибка · ' + ((error && error.message) || error)); }
   try {
     // Remote tunables (site selectors, extra domains, render limits) from GitHub.
-    const response = await sendMessage({ type: 'mt-config-get' });
+    const configStarted = performance.now();
+    const response = await sendMessage({ type: 'mt-config-get' }, 8000);
     if (response && response.config) applyContentConfig(response.config);
-  } catch { /* keep built-in defaults */ }
+    traceDiag('Удалённый конфиг получен за ' + Math.round(performance.now() - configStarted) + ' мс');
+  } catch (error) { traceDiag('Удалённый конфиг: ошибка · ' + ((error && error.message) || error)); }
   await loadPosition();
   refreshMode();
+  traceDiag('Режим страницы: ' + (pageMode || 'глава не найдена'));
   bindButton();
   addEventListener('resize', placeButton);
   window.visualViewport?.addEventListener('resize', placeButton);

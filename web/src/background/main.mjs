@@ -14,36 +14,72 @@ const cooldowns = new Map();
 // ---------------------------------------------------------------------------
 // Native messaging (SafariWebExtensionHandler.swift)
 
-function nativeMessage(payload) {
+/**
+ * Safari on iOS sometimes fires the callback AND returns a promise that
+ * resolves to undefined (or never fires the callback at all). Ignore empty
+ * values, wait for the real reply and never hang longer than timeoutMs.
+ */
+function nativeMessage(payload, timeoutMs = 12_000) {
   return new Promise((resolve, reject) => {
     let settled = false;
-    const finish = value => { if (!settled) { settled = true; resolve(value); } };
-    const fail = error => { if (!settled) { settled = true; reject(error); } };
+    let timer = null;
+    const finish = value => {
+      if (settled || value === undefined || value === null) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(value);
+    };
+    const fail = error => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(error);
+    };
+    timer = setTimeout(() => fail(Object.assign(
+      new Error('Нативный обработчик не ответил за ' + Math.round(timeoutMs / 1000) + ' с.'),
+      { code: 'native-timeout' }
+    )), timeoutMs);
     try {
       const maybe = browser.runtime.sendNativeMessage(NATIVE_APP, payload, response => {
         const err = browser.runtime.lastError;
         if (err) { fail(new Error(err.message || 'native-error')); return; }
         finish(response);
       });
-      if (maybe && typeof maybe.then === 'function') maybe.then(finish, fail);
+      if (maybe && typeof maybe.then === 'function') {
+        maybe.then(finish, error => {
+          // If the promise rejects, give a late callback a short chance before failing.
+          setTimeout(() => fail(error instanceof Error ? error : new Error(String(error))), 300);
+        });
+      }
     } catch (error) { fail(error); }
   });
 }
 
-async function nativeRequest(payload) {
-  const result = await nativeMessage(payload);
-  if (!result || typeof result !== 'object') {
-    throw Object.assign(new Error('Нативное расширение не ответило. Включено ли оно в настройках Safari?'), { code: 'native' });
+async function nativeRequest(payload, options = {}) {
+  const timeoutMs = options.timeoutMs || 12_000;
+  const retries = options.retries === undefined ? 1 : options.retries;
+  let lastError = null;
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    try {
+      const result = await nativeMessage(payload, timeoutMs);
+      if (!result || typeof result !== 'object') {
+        throw Object.assign(new Error('Нативное расширение не ответило. Включено ли оно в настройках Safari?'), { code: 'native' });
+      }
+      if (result.error) {
+        throw Object.assign(new Error('Ошибка нативного обработчика: ' + result.error + (result.status ? ' (' + result.status + ')' : '')), { code: 'native', native: result });
+      }
+      return result;
+    } catch (error) {
+      lastError = error;
+      if (error.native) throw error; // the handler replied with an error; retrying will not help
+    }
   }
-  if (result.error) {
-    throw Object.assign(new Error('Ошибка нативного обработчика: ' + result.error + (result.status ? ' (' + result.status + ')' : '')), { code: 'native', native: result });
-  }
-  return result;
+  throw lastError;
 }
 
 async function nativePing() {
   const started = Date.now();
-  const res = await nativeRequest({ type: 'ping' });
+  const res = await nativeRequest({ type: 'ping' }, { timeoutMs: 6000, retries: 1 });
   return { ok: Boolean(res.ok), version: res.version || '', platform: res.platform || '', ms: Date.now() - started };
 }
 
@@ -476,7 +512,7 @@ async function handleOcr(msg) {
   const image = String(msg.image || '');
   if (!image) throw new Error('Пустое изображение.');
   const languages = Array.isArray(msg.languages) ? msg.languages.filter(item => typeof item === 'string') : [];
-  const result = await nativeRequest({ type: 'ocr', image, languages });
+  const result = await nativeRequest({ type: 'ocr', image, languages }, { timeoutMs: 20_000, retries: 1 });
   return { lines: Array.isArray(result.lines) ? result.lines : [], width: result.width || 0, height: result.height || 0 };
 }
 
