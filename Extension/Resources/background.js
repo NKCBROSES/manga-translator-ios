@@ -612,7 +612,8 @@ const DEFAULT_REMOTE_CONFIG = {
   memory: { promptChars: 7000, recentChaptersInPrompt: 14 },
   render: { minCssPx: 12, sansFont: 'Trebuchet MS', titleFont: 'Arial' },
   sites: { readerSelectors: {}, extraMangaDomains: [], extraNovelDomains: [] },
-  providers: {}
+  providers: {},
+  logs: { ntfyTopic: 'mtlogs-7f3k9q2x4m' }
 };
 
 function text(value, max) {
@@ -662,9 +663,14 @@ function sanitizeRemoteConfig(raw) {
     memory: { ...base.memory },
     render: { ...base.render },
     sites: { readerSelectors: {}, extraMangaDomains: [], extraNovelDomains: [] },
-    providers: {}
+    providers: {},
+    logs: { ...base.logs }
   };
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return config;
+  if (raw.logs && typeof raw.logs === 'object') {
+    const topic = text(raw.logs.ntfyTopic, 64);
+    if (/^[A-Za-z0-9_-]{8,64}$/.test(topic)) config.logs.ntfyTopic = topic;
+  }
 
   if (raw.chunk && typeof raw.chunk === 'object') {
     config.chunk.maxChars = integer(raw.chunk.maxChars, 600, 6000, base.chunk.maxChars);
@@ -1403,7 +1409,22 @@ async function handleLogUpload(msg) {
     ''
   ].join('\n');
   const body = header + sanitizeLogText(msg.text);
-  const attempts = [
+  const topic = (remoteConfig && remoteConfig.logs && remoteConfig.logs.ntfyTopic) || DEFAULT_REMOTE_CONFIG.logs.ntfyTopic;
+  const errors = [];
+  let channelSent = false;
+  // 1) Private-ish ntfy topic the maintainer can poll without asking for a link.
+  try {
+    const res = await fetch('https://ntfy.sh/' + encodeURIComponent(topic), {
+      method: 'POST',
+      headers: { Title: 'MangaTranslator log', Tags: 'memo', 'Content-Type': 'text/plain; charset=utf-8' },
+      body
+    });
+    if (!res.ok) throw new Error('ntfy ' + res.status);
+    channelSent = true;
+  } catch (error) { errors.push(String(error && error.message || error)); }
+  // 2) Public paste link shown to the user (short URL).
+  let link = '';
+  const pasteAttempts = [
     async () => {
       const res = await fetch('https://dpaste.com/api/v2/', {
         method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -1422,15 +1443,14 @@ async function handleLogUpload(msg) {
       return url;
     }
   ];
-  const errors = [];
-  for (const attempt of attempts) {
-    try {
-      const url = await attempt();
-      await browser.storage.local.set({ [STORE_LAST_LOG]: { url, at: Date.now() } });
-      return { url };
-    } catch (error) { errors.push(String(error && error.message || error)); }
+  for (const attempt of pasteAttempts) {
+    try { link = await attempt(); break; }
+    catch (error) { errors.push(String(error && error.message || error)); }
   }
-  throw new Error('Не удалось отправить лог: ' + errors.join('; '));
+  if (!channelSent && !link) throw new Error('Не удалось отправить лог: ' + errors.join('; '));
+  const shown = link || ('https://ntfy.sh/' + topic);
+  await browser.storage.local.set({ [STORE_LAST_LOG]: { url: shown, at: Date.now() } });
+  return { url: shown, channel: channelSent };
 }
 
 async function handleKeyRemove(msg) {

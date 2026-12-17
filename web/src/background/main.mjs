@@ -545,7 +545,22 @@ async function handleLogUpload(msg) {
     ''
   ].join('\n');
   const body = header + sanitizeLogText(msg.text);
-  const attempts = [
+  const topic = (remoteConfig && remoteConfig.logs && remoteConfig.logs.ntfyTopic) || DEFAULT_REMOTE_CONFIG.logs.ntfyTopic;
+  const errors = [];
+  let channelSent = false;
+  // 1) Private-ish ntfy topic the maintainer can poll without asking for a link.
+  try {
+    const res = await fetch('https://ntfy.sh/' + encodeURIComponent(topic), {
+      method: 'POST',
+      headers: { Title: 'MangaTranslator log', Tags: 'memo', 'Content-Type': 'text/plain; charset=utf-8' },
+      body
+    });
+    if (!res.ok) throw new Error('ntfy ' + res.status);
+    channelSent = true;
+  } catch (error) { errors.push(String(error && error.message || error)); }
+  // 2) Public paste link shown to the user (short URL).
+  let link = '';
+  const pasteAttempts = [
     async () => {
       const res = await fetch('https://dpaste.com/api/v2/', {
         method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -564,15 +579,14 @@ async function handleLogUpload(msg) {
       return url;
     }
   ];
-  const errors = [];
-  for (const attempt of attempts) {
-    try {
-      const url = await attempt();
-      await browser.storage.local.set({ [STORE_LAST_LOG]: { url, at: Date.now() } });
-      return { url };
-    } catch (error) { errors.push(String(error && error.message || error)); }
+  for (const attempt of pasteAttempts) {
+    try { link = await attempt(); break; }
+    catch (error) { errors.push(String(error && error.message || error)); }
   }
-  throw new Error('Не удалось отправить лог: ' + errors.join('; '));
+  if (!channelSent && !link) throw new Error('Не удалось отправить лог: ' + errors.join('; '));
+  const shown = link || ('https://ntfy.sh/' + topic);
+  await browser.storage.local.set({ [STORE_LAST_LOG]: { url: shown, at: Date.now() } });
+  return { url: shown, channel: channelSent };
 }
 
 async function handleKeyRemove(msg) {

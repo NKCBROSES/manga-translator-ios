@@ -21,5 +21,8 @@
     "extraMangaDomains": [],
     "extraNovelDomains": []
   },
-  "providers": {}
+  "providers": {},
+  "logs": {
+    "ntfyTopic": "mtlogs-7f3k9q2x4m"
+  }
 }

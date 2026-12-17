@@ -12,7 +12,8 @@ export const DEFAULT_REMOTE_CONFIG = {
   memory: { promptChars: 7000, recentChaptersInPrompt: 14 },
   render: { minCssPx: 12, sansFont: 'Trebuchet MS', titleFont: 'Arial' },
   sites: { readerSelectors: {}, extraMangaDomains: [], extraNovelDomains: [] },
-  providers: {}
+  providers: {},
+  logs: { ntfyTopic: 'mtlogs-7f3k9q2x4m' }
 };
 
 function text(value, max) {
@@ -62,9 +63,14 @@ export function sanitizeRemoteConfig(raw) {
     memory: { ...base.memory },
     render: { ...base.render },
     sites: { readerSelectors: {}, extraMangaDomains: [], extraNovelDomains: [] },
-    providers: {}
+    providers: {},
+    logs: { ...base.logs }
   };
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return config;
+  if (raw.logs && typeof raw.logs === 'object') {
+    const topic = text(raw.logs.ntfyTopic, 64);
+    if (/^[A-Za-z0-9_-]{8,64}$/.test(topic)) config.logs.ntfyTopic = topic;
+  }
 
   if (raw.chunk && typeof raw.chunk === 'object') {
     config.chunk.maxChars = integer(raw.chunk.maxChars, 600, 6000, base.chunk.maxChars);
