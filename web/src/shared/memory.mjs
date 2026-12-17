@@ -221,8 +221,9 @@ function entryLine(entry, withGender) {
 }
 
 /** Compact Russian text block inserted into the translation prompt. */
-export function memoryForPrompt(memory, maxChars = MEMORY_LIMITS.promptChars) {
+export function memoryForPrompt(memory, maxChars = MEMORY_LIMITS.promptChars, recentLimit = MEMORY_LIMITS.recentChaptersInPrompt) {
   const m = normalizeMemory(memory);
+  const recentCount = Math.min(60, Math.max(1, Number(recentLimit) || MEMORY_LIMITS.recentChaptersInPrompt));
   const sections = [];
   const header = 'ПАМЯТЬ СЕРИИ «' + (m.seriesTitle || 'без названия') + '»' +
     (m.language ? ' (язык оригинала: ' + m.language + ')' : '') + '.\n' +
@@ -237,7 +238,7 @@ export function memoryForPrompt(memory, maxChars = MEMORY_LIMITS.promptChars) {
   if (m.styleNotes) sections.push('СТИЛЬ И ОБРАЩЕНИЯ:\n' + m.styleNotes);
   if (m.overallSummary) sections.push('ОБЩИЙ ПЕРЕСКАЗ СЮЖЕТА (для контекста):\n' + m.overallSummary);
   if (m.chapters.length) {
-    const recent = m.chapters.slice(-MEMORY_LIMITS.recentChaptersInPrompt);
+    const recent = m.chapters.slice(-recentCount);
     sections.push('ПРЕДЫДУЩИЕ ГЛАВЫ:\n' + recent.map(c => '• ' + (c.title || 'глава') + ': ' + c.summary).join('\n'));
   }
   return truncate(sections.join('\n\n'), maxChars);

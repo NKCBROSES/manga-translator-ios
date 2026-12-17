@@ -77,8 +77,18 @@ function createSandbox() {
   };
 }
 
+const REMOTE_FIXTURE = {
+  schema: 1,
+  prompt: { extraRules: 'ПРАВИЛО-ИЗ-КОНФИГА: обращайся к персонажам на «вы», если они незнакомы.' },
+  memory: { recentChaptersInPrompt: 2 },
+  providers: { groq: { defaultModel: 'openai/gpt-oss-120b', models: ['openai/gpt-oss-120b', 'qwen/qwen3.8-27b'] } }
+};
+
 function llmFetch(log) {
   return async (url, options) => {
+    if (String(url).includes('remote/config.json')) {
+      return new Response(JSON.stringify(REMOTE_FIXTURE), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
     const body = JSON.parse(options.body);
     const content = body.messages[0].content;
     log.push(content);
@@ -144,6 +154,16 @@ test('background: translation batch fills series memory and reuses it in later c
   bg.setFetch(llmFetch(log));
   const added = await bg.send({ type: 'mt-key-add', provider: 'groq', key: 'gsk_fake_key_for_tests_123456' });
 
+  // Remote config is fetched from GitHub raw, cached on device and applied without reinstalling.
+  const refreshed = await bg.send({ type: 'mt-config-refresh' });
+  assert.match(refreshed.config.prompt.extraRules, /ПРАВИЛО-ИЗ-КОНФИГА/);
+  const cfgGet = await bg.send({ type: 'mt-config-get' });
+  assert.match(cfgGet.config.prompt.extraRules, /ПРАВИЛО-ИЗ-КОНФИГА/);
+  const bootWithCfg = await bg.send({ type: 'mt-boot' });
+  const groq = bootWithCfg.providers.find(provider => provider.id === 'groq');
+  assert.equal(groq.defaultModel, 'openai/gpt-oss-120b');
+  assert.ok(groq.models.includes('qwen/qwen3.8-27b'));
+
   const seriesKey = 'manga:example.org:demo-series';
   const first = await bg.send({
     type: 'mt-translate-batch', mode: 'manga', seriesKey, seriesTitle: 'Demo Series',
@@ -175,6 +195,7 @@ test('background: translation batch fills series memory and reuses it in later c
   assert.match(secondPrompt, /ПРЕДЫДУЩИЕ ГЛАВЫ/);
   assert.match(secondPrompt, /Глава: 2 реплик\./);
   assert.match(secondPrompt, /ОБЩИЙ ПЕРЕСКАЗ СЮЖЕТА/);
+  assert.match(secondPrompt, /ПРАВИЛО-ИЗ-КОНФИГА/);
   const stored2 = bg.storage.get('mt-memory:' + seriesKey);
   assert.equal(stored2.chapters.length, 2);
   assert.equal(stored2.names.length, 1, 'same name is not duplicated');

@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "chunk": {
+    "maxChars": 2200,
+    "maxBlocks": 40
+  },
+  "prompt": {
+    "extraRules": ""
+  },
+  "memory": {
+    "promptChars": 7000,
+    "recentChaptersInPrompt": 14
+  },
+  "render": {
+    "minCssPx": 12,
+    "sansFont": "Trebuchet MS",
+    "titleFont": "Arial"
+  },
+  "sites": {
+    "readerSelectors": {},
+    "extraMangaDomains": [],
+    "extraNovelDomains": []
+  },
+  "providers": {}
+}

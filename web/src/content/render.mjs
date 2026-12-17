@@ -168,8 +168,12 @@ function renderPageOverlay(page, items, options = {}) {
   const ctx = document.createElement('canvas').getContext('2d');
   const unplaced = [];
   if (!ctx) return { placed: 0, unplaced: items.slice(), svg: null };
+  const renderCfg = (typeof CONTENT_CONFIG !== 'undefined' && CONTENT_CONFIG && CONTENT_CONFIG.render) ? CONTENT_CONFIG.render : {};
+  const minCssPx = Number(renderCfg.minCssPx) || 12;
+  const sansFont = typeof renderCfg.sansFont === 'string' && renderCfg.sansFont ? renderCfg.sansFont : 'Trebuchet MS';
+  const titleFont = typeof renderCfg.titleFont === 'string' && renderCfg.titleFont ? renderCfg.titleFont : 'Arial';
   const screen = (img.getBoundingClientRect && img.getBoundingClientRect().width) || Math.min(window.innerWidth || 390, 390);
-  const mustRead = Math.ceil(12 * 1000 / Math.max(120, screen));
+  const mustRead = Math.ceil(minCssPx * 1000 / Math.max(120, screen));
   const occupied = [];
   let placed = 0;
   const sx = value => value * 1000;
@@ -211,7 +215,7 @@ function renderPageOverlay(page, items, options = {}) {
     const style = item.style || 'normal';
     const strong = Boolean(letters || flatTitle || style === 'emphasis' || caps);
     const italic = Boolean((ink && ink.slanted) || style === 'thought' || style === 'whisper');
-    const family = flatTitle ? 'Arial' : 'Trebuchet MS';
+    const family = flatTitle ? titleFont : sansFont;
     const proportionList = letters ? [0.96] : [0.84, 0.72, 0.60, 0.48];
 
     let layout = fitText(ctx, {

@@ -533,6 +533,11 @@ async function initContent() {
     const response = await sendMessage({ type: 'mt-settings-get' });
     if (response && response.settings) settings = response.settings;
   } catch { /* background may still be waking up */ }
+  try {
+    // Remote tunables (site selectors, extra domains, render limits) from GitHub.
+    const response = await sendMessage({ type: 'mt-config-get' });
+    if (response && response.config) applyContentConfig(response.config);
+  } catch { /* keep built-in defaults */ }
   await loadPosition();
   refreshMode();
   bindButton();

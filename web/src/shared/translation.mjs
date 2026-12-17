@@ -43,10 +43,12 @@ const RESPONSE_SHAPE = 'Формат ответа (строго один JSON-о
   '"canonUpdates" — только явные сюжетные изменения или исправления ранее закреплённого канона; если их нет — пустой массив. ' +
   '"chapterSummary" и "overallSummary" пиши по-русски, кратко и фактологично.';
 
-export function buildTranslationPrompt({ mode, seriesTitle, chapterTitle, chapterUrl, memoryText, blocks, sourceLanguage }) {
+export function buildTranslationPrompt({ mode, seriesTitle, chapterTitle, chapterUrl, memoryText, blocks, sourceLanguage, extraRules }) {
   const rules = COMMON_RULES.slice();
   if (mode === 'novel') rules.push(...NOVEL_RULES);
   else rules.push(...MANGA_RULES);
+  const extra = typeof extraRules === 'string' ? extraRules.trim() : '';
+  if (extra) rules.push('ДОПОЛНИТЕЛЬНЫЕ ТРЕБОВАНИЯ (обновляются удалённо; соблюдай их наравне с основными):\n' + extra);
   const payload = {
     targetLanguage: 'ru',
     sourceLanguage: sourceLanguage && sourceLanguage !== 'auto' ? sourceLanguage : 'определи по тексту',

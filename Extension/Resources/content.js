@@ -457,8 +457,11 @@ function siteDomain(hostname) {
 
 const PAGE_HOST = location.hostname.toLowerCase().replace(/\.$/, '');
 const DOMAIN = siteDomain(location.hostname);
-const CATALOG_MANGA = (SITES.manga || []).some(d => DOMAIN === d || DOMAIN.endsWith('.' + d));
-const CATALOG_NOVEL = (SITES.novels || []).some(d => DOMAIN === d || DOMAIN.endsWith('.' + d));
+let CATALOG_MANGA = (SITES.manga || []).some(d => DOMAIN === d || DOMAIN.endsWith('.' + d));
+let CATALOG_NOVEL = (SITES.novels || []).some(d => DOMAIN === d || DOMAIN.endsWith('.' + d));
+// Remote content configuration (sites/selectors/render limits). Null until the
+// background worker returns the cached remote config.
+let CONTENT_CONFIG = null;
 
 function chapterAddress(href) {
   let url;
@@ -497,10 +500,38 @@ const READER_SELECTORS = {
   'asuracomic.net': '#readerarea img',
   'asurascans.com': '#readerarea img'
 };
-const READER_SELECTOR = READER_SELECTORS[DOMAIN] || READER_SELECTORS[DOMAIN.split('.').slice(-2).join('.')] || '';
-const MANGA_SELECTOR = READER_SELECTOR ||
+const BUILTIN_READER_SELECTOR = READER_SELECTORS[DOMAIN] || READER_SELECTORS[DOMAIN.split('.').slice(-2).join('.')] || '';
+const BASE_MANGA_SELECTOR =
   '#_imageList img,#readerarea img,#reader img,.reading-content img,.chapter-images img,.reader-image img,#viewer img,.viewer_img img,.chapter-content img,.container-chapter-reader img,[data-testid*="page"] img,.page-break img';
-const NOVEL_SELECTOR = '#chapter-content,#chapterContent,#chaptercontent,#chapter-text,#chr-content,.chr-c,.chapter-content,.chapter_content,.chapter-inner,.chapter-text,.reading-content,.reading-area,.chapter-body,.reader-content,.text-left.w-full,.episode-content,.widget-episodeBody,#novel_honbun,.p-novel__text,.showtxt,.fr-view,main article,article';
+const BASE_NOVEL_SELECTOR = '#chapter-content,#chapterContent,#chaptercontent,#chapter-text,#chr-content,.chr-c,.chapter-content,.chapter_content,.chapter-inner,.chapter-text,.reading-content,.reading-area,.chapter-body,.reader-content,.text-left.w-full,.episode-content,.widget-episodeBody,#novel_honbun,.p-novel__text,.showtxt,.fr-view,main article,article';
+// Overridable from remote/config.json without reinstalling the app.
+let READER_SELECTOR = BUILTIN_READER_SELECTOR;
+let CUSTOM_MANGA_SELECTOR = '';
+let CUSTOM_NOVEL_SELECTOR = '';
+
+function activeMangaSelector() {
+  return CUSTOM_MANGA_SELECTOR || READER_SELECTOR || BASE_MANGA_SELECTOR;
+}
+
+function activeNovelSelector() {
+  return CUSTOM_NOVEL_SELECTOR || BASE_NOVEL_SELECTOR;
+}
+
+/** Applies remote configuration received from the background worker. */
+function applyContentConfig(config) {
+  CONTENT_CONFIG = config || null;
+  const sites = config && config.sites ? config.sites : {};
+  const extraManga = Array.isArray(sites.extraMangaDomains) ? sites.extraMangaDomains : [];
+  const extraNovel = Array.isArray(sites.extraNovelDomains) ? sites.extraNovelDomains : [];
+  const hit = list => list.some(d => DOMAIN === d || DOMAIN.endsWith('.' + d));
+  if (!CATALOG_MANGA && hit(extraManga)) CATALOG_MANGA = true;
+  if (!CATALOG_NOVEL && hit(extraNovel)) CATALOG_NOVEL = true;
+  const selectors = sites.readerSelectors && typeof sites.readerSelectors === 'object' ? sites.readerSelectors : {};
+  const remoteReader = selectors[DOMAIN] || selectors[DOMAIN.split('.').slice(-2).join('.')] || '';
+  if (typeof remoteReader === 'string' && remoteReader.trim()) READER_SELECTOR = remoteReader.trim();
+  if (typeof sites.mangaSelector === 'string' && sites.mangaSelector.trim()) CUSTOM_MANGA_SELECTOR = sites.mangaSelector.trim();
+  if (typeof sites.novelSelector === 'string' && sites.novelSelector.trim()) CUSTOM_NOVEL_SELECTOR = sites.novelSelector.trim();
+}
 
 const PEPPER_EPISODE = /^\/[^/]+\/webcomic\/ep\d+_[^/]+\.html$/i;
 const INN_CHAPTER = /^\/\d{4}\/\d{2}\/\d{2}\/(?:rw)?\d[\w.-]*\/?$/i;
@@ -523,7 +554,7 @@ function visible(el) {
 function isComicPage(img) {
   if (img.naturalWidth >= 240 && img.naturalHeight >= 260) return true;
   return img.naturalWidth >= 120 && img.naturalHeight >= 40 && img.naturalWidth * img.naturalHeight >= 18000 &&
-    img.matches(MANGA_SELECTOR + ',.webcomic-page img,.main-width img.imgholder,picture img[alt*=" Page "]');
+    img.matches(activeMangaSelector() + ',.webcomic-page img,.main-width img.imgholder,picture img[alt*=" Page "]');
 }
 
 function hasDeferredImage(img) {
@@ -546,7 +577,7 @@ function comicImages(includePending = false) {
     if (document.querySelector('.js-viewer-content,canvas.js-page-image,.js-link-page')) return [];
   }
   const pepper = DOMAIN === 'peppercarrot.com' && PEPPER_EPISODE.test(location.pathname);
-  const selector = pepper ? '.webcomic-page img[title^="Page "]' : (READER_SELECTOR || MANGA_SELECTOR);
+  const selector = pepper ? '.webcomic-page img[title^="Page "]' : activeMangaSelector();
   const collect = (list, pending) => [...list].filter(img => img instanceof HTMLImageElement && visible(img) &&
     (isComicPage(img) || (pending && hasDeferredImage(img))) && img.getBoundingClientRect().width >= 160 &&
     !img.closest('nav,header,footer,aside,[role=navigation],.comments,.recommendations'));
@@ -563,7 +594,7 @@ function prose() {
   if (!chapterDetected()) return [];
   const selector = inn ? '#reader-content #main-content,.entry-content,.chapter-content'
     : DOMAIN === 'ncode.syosetu.com' && document.querySelector('.p-novel__body .js-novel-text') ? '.p-novel__body .js-novel-text'
-      : NOVEL_SELECTOR;
+      : activeNovelSelector();
   const candidates = [...document.querySelectorAll(selector)].filter(visible);
   for (const container of candidates) {
     const paragraphs = [...container.querySelectorAll('p,[data-paragraph],.chapter-paragraph')]
@@ -1238,8 +1269,12 @@ function renderPageOverlay(page, items, options = {}) {
   const ctx = document.createElement('canvas').getContext('2d');
   const unplaced = [];
   if (!ctx) return { placed: 0, unplaced: items.slice(), svg: null };
+  const renderCfg = (typeof CONTENT_CONFIG !== 'undefined' && CONTENT_CONFIG && CONTENT_CONFIG.render) ? CONTENT_CONFIG.render : {};
+  const minCssPx = Number(renderCfg.minCssPx) || 12;
+  const sansFont = typeof renderCfg.sansFont === 'string' && renderCfg.sansFont ? renderCfg.sansFont : 'Trebuchet MS';
+  const titleFont = typeof renderCfg.titleFont === 'string' && renderCfg.titleFont ? renderCfg.titleFont : 'Arial';
   const screen = (img.getBoundingClientRect && img.getBoundingClientRect().width) || Math.min(window.innerWidth || 390, 390);
-  const mustRead = Math.ceil(12 * 1000 / Math.max(120, screen));
+  const mustRead = Math.ceil(minCssPx * 1000 / Math.max(120, screen));
   const occupied = [];
   let placed = 0;
   const sx = value => value * 1000;
@@ -1281,7 +1316,7 @@ function renderPageOverlay(page, items, options = {}) {
     const style = item.style || 'normal';
     const strong = Boolean(letters || flatTitle || style === 'emphasis' || caps);
     const italic = Boolean((ink && ink.slanted) || style === 'thought' || style === 'whisper');
-    const family = flatTitle ? 'Arial' : 'Trebuchet MS';
+    const family = flatTitle ? titleFont : sansFont;
     const proportionList = letters ? [0.96] : [0.84, 0.72, 0.60, 0.48];
 
     let layout = fitText(ctx, {
@@ -1904,6 +1939,11 @@ async function initContent() {
     const response = await sendMessage({ type: 'mt-settings-get' });
     if (response && response.settings) settings = response.settings;
   } catch { /* background may still be waking up */ }
+  try {
+    // Remote tunables (site selectors, extra domains, render limits) from GitHub.
+    const response = await sendMessage({ type: 'mt-config-get' });
+    if (response && response.config) applyContentConfig(response.config);
+  } catch { /* keep built-in defaults */ }
   await loadPosition();
   refreshMode();
   bindButton();

@@ -5,6 +5,49 @@ import { stableId, normKey, comicSeriesTitle, seriesKeyFor, extractJsonObject, t
 import { buildRequest, parseAnswer, callProvider, detectProvider, routeFor, PROVIDER_ORDER } from '../src/shared/providers.mjs';
 import { emptyMemory, normalizeMemory, mergeMemory, memoryForPrompt, mergeEntries } from '../src/shared/memory.mjs';
 import { buildTranslationPrompt, planChunks, splitChunk, parseTranslationResponse } from '../src/shared/translation.mjs';
+import { sanitizeRemoteConfig, DEFAULT_REMOTE_CONFIG } from '../src/shared/remote-config.mjs';
+
+test('remote config is sanitized, clamped and merged onto defaults', () => {
+  assert.deepEqual(sanitizeRemoteConfig(null), DEFAULT_REMOTE_CONFIG);
+  const cfg = sanitizeRemoteConfig({
+    chunk: { maxChars: 1, maxBlocks: 999 },
+    prompt: { extraRules: '  пиши кратко  ' },
+    memory: { promptChars: 999999, recentChaptersInPrompt: 7 },
+    render: { minCssPx: 99, sansFont: 'Comic Sans MS', titleFont: 'Bad;Font' },
+    sites: {
+      extraMangaDomains: ['Example.ORG', 'bad domain', 'x', 'mangadex.org', 'example.org'],
+      extraNovelDomains: ['royalroad.com'],
+      readerSelectors: { 'example.org': 'main img.page', 'bad domain': 'x', 'ok.org': '' },
+      mangaSelector: '.custom img',
+      novelSelector: '  '
+    },
+    providers: {
+      groq: { defaultModel: 'openai/gpt-oss-120b', models: ['a', 'b'] },
+      cloudflare: { defaultModel: '' },
+      'Bad Provider': { defaultModel: 'x' }
+    }
+  });
+  assert.equal(cfg.chunk.maxChars, 600);
+  assert.equal(cfg.chunk.maxBlocks, 120);
+  assert.equal(cfg.prompt.extraRules, 'пиши кратко');
+  assert.equal(cfg.memory.promptChars, 12000);
+  assert.equal(cfg.memory.recentChaptersInPrompt, 7);
+  assert.equal(cfg.render.minCssPx, 20);
+  assert.equal(cfg.render.sansFont, 'Comic Sans MS');
+  assert.equal(cfg.render.titleFont, 'Arial');
+  assert.deepEqual(cfg.sites.extraMangaDomains, ['example.org', 'mangadex.org']);
+  assert.deepEqual(cfg.sites.extraNovelDomains, ['royalroad.com']);
+  assert.deepEqual(cfg.sites.readerSelectors, { 'example.org': 'main img.page' });
+  assert.equal(cfg.sites.mangaSelector, '.custom img');
+  assert.equal(cfg.sites.novelSelector, undefined);
+  assert.deepEqual(cfg.providers.groq, { defaultModel: 'openai/gpt-oss-120b', models: ['a', 'b'] });
+  assert.equal(cfg.providers.cloudflare, undefined);
+  assert.equal(Object.hasOwn(cfg.providers, 'Bad Provider'), false);
+
+  // Extra remote rules are appended to the prompt; limits affect memory prompt.
+  const prompt = buildTranslationPrompt({ mode: 'manga', blocks: [{ id: '0:0', text: 'Hi' }], extraRules: 'ПИШИ КРАТКО' });
+  assert.match(prompt.prompt, /ДОПОЛНИТЕЛЬНЫЕ ТРЕБОВАНИЯ[\s\S]*ПИШИ КРАТКО/);
+});
 
 test('stableId and extractJsonObject are deterministic and tolerant', () => {
   assert.equal(stableId('abc'), stableId('abc'));

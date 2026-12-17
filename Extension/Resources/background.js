@@ -315,8 +315,9 @@ function entryLine(entry, withGender) {
 }
 
 /** Compact Russian text block inserted into the translation prompt. */
-function memoryForPrompt(memory, maxChars = MEMORY_LIMITS.promptChars) {
+function memoryForPrompt(memory, maxChars = MEMORY_LIMITS.promptChars, recentLimit = MEMORY_LIMITS.recentChaptersInPrompt) {
   const m = normalizeMemory(memory);
+  const recentCount = Math.min(60, Math.max(1, Number(recentLimit) || MEMORY_LIMITS.recentChaptersInPrompt));
   const sections = [];
   const header = 'ПАМЯТЬ СЕРИИ «' + (m.seriesTitle || 'без названия') + '»' +
     (m.language ? ' (язык оригинала: ' + m.language + ')' : '') + '.\n' +
@@ -331,7 +332,7 @@ function memoryForPrompt(memory, maxChars = MEMORY_LIMITS.promptChars) {
   if (m.styleNotes) sections.push('СТИЛЬ И ОБРАЩЕНИЯ:\n' + m.styleNotes);
   if (m.overallSummary) sections.push('ОБЩИЙ ПЕРЕСКАЗ СЮЖЕТА (для контекста):\n' + m.overallSummary);
   if (m.chapters.length) {
-    const recent = m.chapters.slice(-MEMORY_LIMITS.recentChaptersInPrompt);
+    const recent = m.chapters.slice(-recentCount);
     sections.push('ПРЕДЫДУЩИЕ ГЛАВЫ:\n' + recent.map(c => '• ' + (c.title || 'глава') + ': ' + c.summary).join('\n'));
   }
   return truncate(sections.join('\n\n'), maxChars);
@@ -596,6 +597,129 @@ async function callProvider(route, prompt, maxTokens, options = {}) {
 }
 
 
+// ---- shared/remote-config.mjs ----
+// Remote configuration: everything that can be tuned without reinstalling the
+// app. Served from the repository (remote/config.json) and cached on device.
+// Only data is remote — executable code stays in the signed app bundle.
+
+const REMOTE_CONFIG_URL = 'https://raw.githubusercontent.com/NKCBROSES/manga-translator-ios/main/remote/config.json';
+const REMOTE_CONFIG_TTL_MS = 5 * 60 * 1000;
+
+const DEFAULT_REMOTE_CONFIG = {
+  schema: 1,
+  chunk: { maxChars: 2200, maxBlocks: 40 },
+  prompt: { extraRules: '' },
+  memory: { promptChars: 7000, recentChaptersInPrompt: 14 },
+  render: { minCssPx: 12, sansFont: 'Trebuchet MS', titleFont: 'Arial' },
+  sites: { readerSelectors: {}, extraMangaDomains: [], extraNovelDomains: [] },
+  providers: {}
+};
+
+function text(value, max) {
+  return typeof value === 'string' ? value.trim().slice(0, max) : '';
+}
+
+function integer(value, min, max, fallback) {
+  const number = Number(value);
+  if (!Number.isFinite(number)) return fallback;
+  return Math.min(max, Math.max(min, Math.round(number)));
+}
+
+function fontName(value, max = 40) {
+  const name = text(value, max);
+  return /^[A-Za-z0-9 \-]{1,40}$/.test(name) ? name : '';
+}
+
+function domainList(value, maxItems = 300) {
+  if (!Array.isArray(value)) return [];
+  const out = [];
+  for (const item of value) {
+    const domain = text(item, 80).toLowerCase();
+    if (/^[a-z0-9][a-z0-9.-]{1,78}$/.test(domain) && !out.includes(domain)) out.push(domain);
+    if (out.length >= maxItems) break;
+  }
+  return out;
+}
+
+function stringList(value, maxItems, maxLength) {
+  if (!Array.isArray(value)) return [];
+  const out = [];
+  for (const item of value) {
+    const entry = text(item, maxLength);
+    if (entry && !out.includes(entry)) out.push(entry);
+    if (out.length >= maxItems) break;
+  }
+  return out;
+}
+
+/** Validates remote JSON, clamps numbers and merges onto the built-in defaults. */
+function sanitizeRemoteConfig(raw) {
+  const base = DEFAULT_REMOTE_CONFIG;
+  const config = {
+    schema: base.schema,
+    chunk: { ...base.chunk },
+    prompt: { ...base.prompt },
+    memory: { ...base.memory },
+    render: { ...base.render },
+    sites: { readerSelectors: {}, extraMangaDomains: [], extraNovelDomains: [] },
+    providers: {}
+  };
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return config;
+
+  if (raw.chunk && typeof raw.chunk === 'object') {
+    config.chunk.maxChars = integer(raw.chunk.maxChars, 600, 6000, base.chunk.maxChars);
+    config.chunk.maxBlocks = integer(raw.chunk.maxBlocks, 5, 120, base.chunk.maxBlocks);
+  }
+  if (raw.prompt && typeof raw.prompt === 'object') {
+    config.prompt.extraRules = text(raw.prompt.extraRules, 4000);
+  }
+  if (raw.memory && typeof raw.memory === 'object') {
+    config.memory.promptChars = integer(raw.memory.promptChars, 1500, 12000, base.memory.promptChars);
+    config.memory.recentChaptersInPrompt = integer(raw.memory.recentChaptersInPrompt, 3, 40, base.memory.recentChaptersInPrompt);
+  }
+  if (raw.render && typeof raw.render === 'object') {
+    config.render.minCssPx = integer(raw.render.minCssPx, 10, 20, base.render.minCssPx);
+    config.render.sansFont = fontName(raw.render.sansFont) || base.render.sansFont;
+    config.render.titleFont = fontName(raw.render.titleFont) || base.render.titleFont;
+  }
+  if (raw.sites && typeof raw.sites === 'object') {
+    config.sites.extraMangaDomains = domainList(raw.sites.extraMangaDomains);
+    config.sites.extraNovelDomains = domainList(raw.sites.extraNovelDomains);
+    const selectors = raw.sites.readerSelectors;
+    if (selectors && typeof selectors === 'object' && !Array.isArray(selectors)) {
+      let count = 0;
+      for (const [key, value] of Object.entries(selectors)) {
+        const domain = text(key, 80).toLowerCase();
+        const selector = text(value, 400);
+        if (!/^[a-z0-9][a-z0-9.-]{1,78}$/.test(domain) || !selector) continue;
+        config.sites.readerSelectors[domain] = selector;
+        if (++count >= 100) break;
+      }
+    }
+    for (const key of ['mangaSelector', 'novelSelector']) {
+      const value = text(raw.sites[key], 400);
+      if (value) config.sites[key] = value;
+    }
+  }
+  if (raw.providers && typeof raw.providers === 'object' && !Array.isArray(raw.providers)) {
+    for (const [id, value] of Object.entries(raw.providers)) {
+      if (!/^[a-z0-9_-]{2,24}$/.test(id) || !value || typeof value !== 'object') continue;
+      const override = {};
+      const defaultModel = text(value.defaultModel, 100);
+      if (defaultModel) override.defaultModel = defaultModel;
+      const models = stringList(value.models, 12, 100);
+      if (models.length) override.models = models;
+      if (Object.keys(override).length) config.providers[id] = override;
+    }
+  }
+  return config;
+}
+
+function remoteConfigChanged(a, b) {
+  return JSON.stringify(a) !== JSON.stringify(b);
+}
+
+
 // ---- shared/translation.mjs ----
 // Prompt construction and response validation for text-only LLM translation.
 
@@ -641,10 +765,12 @@ const RESPONSE_SHAPE = 'Формат ответа (строго один JSON-о
   '"canonUpdates" — только явные сюжетные изменения или исправления ранее закреплённого канона; если их нет — пустой массив. ' +
   '"chapterSummary" и "overallSummary" пиши по-русски, кратко и фактологично.';
 
-function buildTranslationPrompt({ mode, seriesTitle, chapterTitle, chapterUrl, memoryText, blocks, sourceLanguage }) {
+function buildTranslationPrompt({ mode, seriesTitle, chapterTitle, chapterUrl, memoryText, blocks, sourceLanguage, extraRules }) {
   const rules = COMMON_RULES.slice();
   if (mode === 'novel') rules.push(...NOVEL_RULES);
   else rules.push(...MANGA_RULES);
+  const extra = typeof extraRules === 'string' ? extraRules.trim() : '';
+  if (extra) rules.push('ДОПОЛНИТЕЛЬНЫЕ ТРЕБОВАНИЯ (обновляются удалённо; соблюдай их наравне с основными):\n' + extra);
   const payload = {
     targetLanguage: 'ru',
     sourceLanguage: sourceLanguage && sourceLanguage !== 'auto' ? sourceLanguage : 'определи по тексту',
@@ -809,6 +935,84 @@ async function saveSettings(next) {
   await browser.storage.local.set({ [STORE_SETTINGS]: next });
 }
 
+// ---------------------------------------------------------------------------
+// Remote configuration (remote/config.json in the GitHub repository)
+
+const STORE_REMOTE_CONFIG = 'mt-remote-config';
+let remoteConfig = null;
+let remoteFetch = null;
+
+function applyProviderOverrides(overrides) {
+  if (!overrides || typeof overrides !== 'object') return;
+  for (const [id, override] of Object.entries(overrides)) {
+    const meta = PROVIDERS[id];
+    if (!meta || !override) continue;
+    if (typeof override.defaultModel === 'string' && override.defaultModel) meta.defaultModel = override.defaultModel;
+    if (Array.isArray(override.models) && override.models.length) meta.models = override.models.slice();
+  }
+}
+
+async function loadStoredRemoteConfig() {
+  if (remoteConfig) return remoteConfig;
+  try {
+    const data = await browser.storage.local.get(STORE_REMOTE_CONFIG);
+    const saved = data[STORE_REMOTE_CONFIG];
+    remoteConfig = sanitizeRemoteConfig(saved && saved.config);
+  } catch { remoteConfig = sanitizeRemoteConfig(null); }
+  applyProviderOverrides(remoteConfig.providers);
+  return remoteConfig;
+}
+
+/** Refresh from GitHub when the cached copy is older than TTL; falls back to the cache. */
+async function refreshRemoteConfig(force = false) {
+  if (remoteFetch) return remoteFetch;
+  remoteFetch = (async () => {
+    try {
+      const data = await browser.storage.local.get(STORE_REMOTE_CONFIG);
+      const saved = data[STORE_REMOTE_CONFIG];
+      const fetchedAt = saved && Number(saved.fetchedAt) || 0;
+      if (!force && fetchedAt && Date.now() - fetchedAt < REMOTE_CONFIG_TTL_MS) {
+        remoteConfig = sanitizeRemoteConfig(saved && saved.config);
+        applyProviderOverrides(remoteConfig.providers);
+        return remoteConfig;
+      }
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 8000);
+      let response;
+      try {
+        response = await fetch(REMOTE_CONFIG_URL + '?t=' + Date.now(), { cache: 'no-store', credentials: 'omit', signal: controller.signal });
+      } finally { clearTimeout(timer); }
+      if (!response.ok) throw new Error('config-http-' + response.status);
+      const raw = await response.json();
+      const next = sanitizeRemoteConfig(raw);
+      remoteConfig = next;
+      applyProviderOverrides(next.providers);
+      await browser.storage.local.set({ [STORE_REMOTE_CONFIG]: { fetchedAt: Date.now(), config: next } });
+    } catch {
+      if (!remoteConfig) {
+        try {
+          const data = await browser.storage.local.get(STORE_REMOTE_CONFIG);
+          remoteConfig = sanitizeRemoteConfig(data[STORE_REMOTE_CONFIG] && data[STORE_REMOTE_CONFIG].config);
+        } catch { remoteConfig = sanitizeRemoteConfig(null); }
+        applyProviderOverrides(remoteConfig.providers);
+      }
+    }
+    return remoteConfig;
+  })().finally(() => { remoteFetch = null; });
+  return remoteFetch;
+}
+
+async function handleConfigGet() {
+  await loadStoredRemoteConfig();
+  // Return the cached config quickly; when it is stale try to refresh, but
+  // never delay the page by more than ~2.5 seconds.
+  await Promise.race([
+    refreshRemoteConfig().catch(() => remoteConfig),
+    sleep(2500).then(() => remoteConfig)
+  ]);
+  return { config: remoteConfig || sanitizeRemoteConfig(null), url: REMOTE_CONFIG_URL };
+}
+
 function keyAccount(id) { return 'key:' + id; }
 
 async function getKeySecret(id, refresh = false) {
@@ -901,8 +1105,11 @@ async function handleTranslateBatch(msg) {
   const finalUpdate = { chapterSummary: '', overallSummary: '', styleNotes: '' };
   let usedRoute = '';
 
+  const remote = await loadStoredRemoteConfig();
+  void refreshRemoteConfig().catch(() => {});
+
   async function runChunk(chunk, depth) {
-    const memoryText = memoryForPrompt(memory);
+    const memoryText = memoryForPrompt(memory, remote.memory.promptChars, remote.memory.recentChaptersInPrompt);
     const { prompt, maxTokens } = buildTranslationPrompt({
       mode,
       seriesTitle: seriesTitle || memory.seriesTitle,
@@ -910,7 +1117,8 @@ async function handleTranslateBatch(msg) {
       chapterUrl: chapter.url,
       memoryText,
       blocks: chunk,
-      sourceLanguage
+      sourceLanguage,
+      extraRules: remote.prompt.extraRules
     });
     let response;
     try {
@@ -945,7 +1153,7 @@ async function handleTranslateBatch(msg) {
     }
   }
 
-  for (const chunk of planChunks(blocks)) {
+  for (const chunk of planChunks(blocks, remote.chunk)) {
     await runChunk(chunk, 0);
   }
 
@@ -967,6 +1175,8 @@ async function handleTranslateBatch(msg) {
 // Settings, keys, memory
 
 async function handleBoot() {
+  await loadStoredRemoteConfig();
+  void refreshRemoteConfig().catch(() => {});
   const settings = await loadSettings();
   const metas = await loadKeysMeta();
   const accounts = await listKeyAccountIds();
@@ -1135,6 +1345,8 @@ async function handleMessage(message) {
   switch (message.type) {
     case 'mt-ping': return { native: await nativePing() };
     case 'mt-boot': return handleBoot();
+    case 'mt-config-get': return handleConfigGet();
+    case 'mt-config-refresh': return { config: await refreshRemoteConfig(true), url: REMOTE_CONFIG_URL };
     case 'mt-settings-get': return { settings: await loadSettings() };
     case 'mt-settings-save': return handleSettingsSave(message);
     case 'mt-key-add': return handleKeyAdd(message);

@@ -77,6 +77,84 @@ async function saveSettings(next) {
   await browser.storage.local.set({ [STORE_SETTINGS]: next });
 }
 
+// ---------------------------------------------------------------------------
+// Remote configuration (remote/config.json in the GitHub repository)
+
+const STORE_REMOTE_CONFIG = 'mt-remote-config';
+let remoteConfig = null;
+let remoteFetch = null;
+
+function applyProviderOverrides(overrides) {
+  if (!overrides || typeof overrides !== 'object') return;
+  for (const [id, override] of Object.entries(overrides)) {
+    const meta = PROVIDERS[id];
+    if (!meta || !override) continue;
+    if (typeof override.defaultModel === 'string' && override.defaultModel) meta.defaultModel = override.defaultModel;
+    if (Array.isArray(override.models) && override.models.length) meta.models = override.models.slice();
+  }
+}
+
+async function loadStoredRemoteConfig() {
+  if (remoteConfig) return remoteConfig;
+  try {
+    const data = await browser.storage.local.get(STORE_REMOTE_CONFIG);
+    const saved = data[STORE_REMOTE_CONFIG];
+    remoteConfig = sanitizeRemoteConfig(saved && saved.config);
+  } catch { remoteConfig = sanitizeRemoteConfig(null); }
+  applyProviderOverrides(remoteConfig.providers);
+  return remoteConfig;
+}
+
+/** Refresh from GitHub when the cached copy is older than TTL; falls back to the cache. */
+async function refreshRemoteConfig(force = false) {
+  if (remoteFetch) return remoteFetch;
+  remoteFetch = (async () => {
+    try {
+      const data = await browser.storage.local.get(STORE_REMOTE_CONFIG);
+      const saved = data[STORE_REMOTE_CONFIG];
+      const fetchedAt = saved && Number(saved.fetchedAt) || 0;
+      if (!force && fetchedAt && Date.now() - fetchedAt < REMOTE_CONFIG_TTL_MS) {
+        remoteConfig = sanitizeRemoteConfig(saved && saved.config);
+        applyProviderOverrides(remoteConfig.providers);
+        return remoteConfig;
+      }
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 8000);
+      let response;
+      try {
+        response = await fetch(REMOTE_CONFIG_URL + '?t=' + Date.now(), { cache: 'no-store', credentials: 'omit', signal: controller.signal });
+      } finally { clearTimeout(timer); }
+      if (!response.ok) throw new Error('config-http-' + response.status);
+      const raw = await response.json();
+      const next = sanitizeRemoteConfig(raw);
+      remoteConfig = next;
+      applyProviderOverrides(next.providers);
+      await browser.storage.local.set({ [STORE_REMOTE_CONFIG]: { fetchedAt: Date.now(), config: next } });
+    } catch {
+      if (!remoteConfig) {
+        try {
+          const data = await browser.storage.local.get(STORE_REMOTE_CONFIG);
+          remoteConfig = sanitizeRemoteConfig(data[STORE_REMOTE_CONFIG] && data[STORE_REMOTE_CONFIG].config);
+        } catch { remoteConfig = sanitizeRemoteConfig(null); }
+        applyProviderOverrides(remoteConfig.providers);
+      }
+    }
+    return remoteConfig;
+  })().finally(() => { remoteFetch = null; });
+  return remoteFetch;
+}
+
+async function handleConfigGet() {
+  await loadStoredRemoteConfig();
+  // Return the cached config quickly; when it is stale try to refresh, but
+  // never delay the page by more than ~2.5 seconds.
+  await Promise.race([
+    refreshRemoteConfig().catch(() => remoteConfig),
+    sleep(2500).then(() => remoteConfig)
+  ]);
+  return { config: remoteConfig || sanitizeRemoteConfig(null), url: REMOTE_CONFIG_URL };
+}
+
 function keyAccount(id) { return 'key:' + id; }
 
 async function getKeySecret(id, refresh = false) {
@@ -169,8 +247,11 @@ async function handleTranslateBatch(msg) {
   const finalUpdate = { chapterSummary: '', overallSummary: '', styleNotes: '' };
   let usedRoute = '';
 
+  const remote = await loadStoredRemoteConfig();
+  void refreshRemoteConfig().catch(() => {});
+
   async function runChunk(chunk, depth) {
-    const memoryText = memoryForPrompt(memory);
+    const memoryText = memoryForPrompt(memory, remote.memory.promptChars, remote.memory.recentChaptersInPrompt);
     const { prompt, maxTokens } = buildTranslationPrompt({
       mode,
       seriesTitle: seriesTitle || memory.seriesTitle,
@@ -178,7 +259,8 @@ async function handleTranslateBatch(msg) {
       chapterUrl: chapter.url,
       memoryText,
       blocks: chunk,
-      sourceLanguage
+      sourceLanguage,
+      extraRules: remote.prompt.extraRules
     });
     let response;
     try {
@@ -213,7 +295,7 @@ async function handleTranslateBatch(msg) {
     }
   }
 
-  for (const chunk of planChunks(blocks)) {
+  for (const chunk of planChunks(blocks, remote.chunk)) {
     await runChunk(chunk, 0);
   }
 
@@ -235,6 +317,8 @@ async function handleTranslateBatch(msg) {
 // Settings, keys, memory
 
 async function handleBoot() {
+  await loadStoredRemoteConfig();
+  void refreshRemoteConfig().catch(() => {});
   const settings = await loadSettings();
   const metas = await loadKeysMeta();
   const accounts = await listKeyAccountIds();
@@ -403,6 +487,8 @@ async function handleMessage(message) {
   switch (message.type) {
     case 'mt-ping': return { native: await nativePing() };
     case 'mt-boot': return handleBoot();
+    case 'mt-config-get': return handleConfigGet();
+    case 'mt-config-refresh': return { config: await refreshRemoteConfig(true), url: REMOTE_CONFIG_URL };
     case 'mt-settings-get': return { settings: await loadSettings() };
     case 'mt-settings-save': return handleSettingsSave(message);
     case 'mt-key-add': return handleKeyAdd(message);
