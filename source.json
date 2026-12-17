@@ -1,0 +1,30 @@
+{
+  "name": "Manga Translator (personal)",
+  "subtitle": "Перевод манги и новелл в Safari",
+  "description": "Личная сборка переводчика манги и новелл для Safari на iPhone. Распознавание текста (Apple Vision) идёт на устройстве, перевод — через API выбранного провайдера с памятью серии.",
+  "iconURL": "https://raw.githubusercontent.com/NKCBROSES/manga-translator-ios/main/web/assets/icon-512.png",
+  "tintColor": "#7FD2BD",
+  "featuredApps": [
+    "com.mangatranslator.ios"
+  ],
+  "apps": [
+    {
+      "name": "Manga Translator",
+      "bundleIdentifier": "com.mangatranslator.ios",
+      "developerName": "Personal build",
+      "subtitle": "Перевод манги и новелл в Safari с памятью серии",
+      "localizedDescription": "Личная сборка переводчика манги и новелл для Safari на iPhone. Распознавание текста (Apple Vision) идёт на устройстве, перевод — через API выбранного провайдера с памятью серии.",
+      "iconURL": "https://raw.githubusercontent.com/NKCBROSES/manga-translator-ios/main/web/assets/icon-512.png",
+      "tintColor": "#7FD2BD",
+      "category": "utilities",
+      "screenshots": [],
+      "version": "0.1.3",
+      "versionDate": "2026-12-17T22:09:20.895Z",
+      "versionDescription": "Сборка 0.1.3 от 2026-12-17. OCR на устройстве, ИИ-перевод текста с памятью серии, вёрстка в облачках, новеллы.",
+      "downloadURL": "https://github.com/NKCBROSES/manga-translator-ios/releases/download/latest-build/MangaTranslator.ipa",
+      "size": 415548,
+      "minOSVersion": "17.0"
+    }
+  ],
+  "news": []
+}
