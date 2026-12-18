@@ -126,6 +126,35 @@ function renderSettings() {
   byId('setting-sfx').checked = Boolean(state.settings && state.settings.sfx);
 }
 
+function renderSites() {
+  const list = byId('site-list');
+  if (!list) return;
+  const sites = state.customSites || [];
+  if (!sites.length) {
+    list.replaceChildren(node('li', { class: 'item' }, node('div', { class: 'item-sub' }, 'Своих сайтов пока нет.')));
+    return;
+  }
+  list.replaceChildren(...sites.map(site => {
+    const remove = node('button', { class: 'small danger', type: 'button' }, 'Удалить');
+    remove.addEventListener('click', async () => {
+      remove.disabled = true;
+      try {
+        const result = await rpc({ type: 'mt-site-remove', domain: site.domain });
+        if (state) state.customSites = result.sites || [];
+        renderSites();
+        byId('site-status').textContent = 'Сайт удалён. Обновите страницу сайта в Safari.';
+      } catch (error) { remove.disabled = false; byId('site-status').textContent = error.message; }
+    });
+    const subtitle = (site.type === 'novel' ? 'новелла (текст)' : 'манга (картинки)') +
+      (site.selector ? ' · селектор: ' + site.selector : ' · автоопределение');
+    return node('li', { class: 'item' },
+      node('div', { class: 'item-title' }, site.domain),
+      node('div', { class: 'item-sub' }, subtitle),
+      node('div', { class: 'item-actions' }, remove)
+    );
+  }));
+}
+
 function renderMemories() {
   const list = byId('memory-list');
   const memories = state.memories || [];
@@ -180,6 +209,7 @@ function render() {
   renderProviders();
   renderKeys();
   renderSettings();
+  renderSites();
   renderMemories();
   renderLastLog();
 }
@@ -251,6 +281,26 @@ function bind() {
     } catch (error) {
       status.textContent = error.message;
     } finally { button.disabled = false; }
+  });
+
+  byId('site-add').addEventListener('click', async () => {
+    const button = byId('site-add');
+    const status = byId('site-status');
+    const domain = byId('site-domain').value.trim();
+    const type = byId('site-type').value;
+    const selector = byId('site-selector').value.trim();
+    if (!domain) { status.textContent = 'Введите домен, например example.com.'; return; }
+    button.disabled = true;
+    status.textContent = 'Сохраняю сайт…';
+    try {
+      const result = await rpc({ type: 'mt-site-add', domain, siteType: type, selector });
+      if (state) state.customSites = result.sites || [];
+      byId('site-domain').value = '';
+      byId('site-selector').value = '';
+      renderSites();
+      status.textContent = 'Сайт добавлен. Обновите страницу сайта в Safari — кнопка перевода появится.';
+    } catch (error) { status.textContent = error.message; }
+    finally { button.disabled = false; }
   });
 
   byId('settings-save').addEventListener('click', async () => {

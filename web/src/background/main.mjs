@@ -7,6 +7,8 @@ const STORE_KEYS = 'mt-keys';
 const STORE_SETTINGS = 'mt-settings';
 const STORE_MEMORY_PREFIX = 'mt-memory:';
 const STORE_PROFILE_PREFIX = 'mt-profile:';
+const STORE_CUSTOM_SITES = 'mt-custom-sites';
+const STORE_SITE_CACHE = 'mt-site-cache';
 const pendingProfiles = new Map();
 // Translation quality/speed priority: Gemini Flash with LOW thinking is fast
 // and handles Russian literary style best; Groq is the fast fallback, etc.
@@ -188,6 +190,58 @@ async function refreshRemoteConfig(force = false) {
   return remoteFetch;
 }
 
+async function loadCustomSites() {
+  try {
+    const data = await browser.storage.local.get(STORE_CUSTOM_SITES);
+    const list = data && data[STORE_CUSTOM_SITES];
+    if (!Array.isArray(list)) return [];
+    return list.filter(entry => entry && typeof entry.domain === 'string' && /^[a-z0-9][a-z0-9.-]{1,78}$/.test(entry.domain))
+      .map(entry => ({
+        domain: entry.domain,
+        type: entry.type === 'novel' ? 'novel' : 'manga',
+        selector: typeof entry.selector === 'string' ? entry.selector.slice(0, 300) : ''
+      })).slice(0, 80);
+  } catch { return []; }
+}
+
+async function saveCustomSites(list) {
+  await browser.storage.local.set({ [STORE_CUSTOM_SITES]: list });
+}
+
+function normalizeCustomDomain(input) {
+  let raw = String(input || '').trim();
+  if (!raw) return '';
+  try {
+    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(raw)) raw = new URL(raw).hostname;
+  } catch { return ''; }
+  raw = raw.split('/')[0].split('?')[0].split('#')[0].split(':')[0].toLowerCase().replace(/\.$/, '');
+  raw = raw.replace(/^www\./, '');
+  return /^[a-z0-9][a-z0-9.-]{1,78}$/.test(raw) ? raw : '';
+}
+
+async function handleSiteAdd(msg) {
+  const domain = normalizeCustomDomain(msg.domain);
+  if (!domain) throw Object.assign(new Error('Введите корректный домен, например example.com.'), { status: 400 });
+  const list = await loadCustomSites();
+  const entry = {
+    domain,
+    type: (msg.siteType || msg.kind) === 'novel' ? 'novel' : 'manga',
+    selector: typeof msg.selector === 'string' ? msg.selector.trim().slice(0, 300) : ''
+  };
+  const index = list.findIndex(item => item.domain === domain);
+  if (index >= 0) list[index] = entry; else list.push(entry);
+  if (list.length > 80) list.splice(0, list.length - 80);
+  await saveCustomSites(list);
+  return { sites: list };
+}
+
+async function handleSiteRemove(msg) {
+  const domain = normalizeCustomDomain(msg.domain);
+  const list = (await loadCustomSites()).filter(item => item.domain !== domain);
+  await saveCustomSites(list);
+  return { sites: list };
+}
+
 async function handleConfigGet() {
   await loadStoredRemoteConfig();
   // Return the cached config quickly; when it is stale try to refresh, but
@@ -196,7 +250,24 @@ async function handleConfigGet() {
     refreshRemoteConfig().catch(() => remoteConfig),
     sleep(2500).then(() => remoteConfig)
   ]);
-  return { config: remoteConfig || sanitizeRemoteConfig(null), url: REMOTE_CONFIG_URL };
+  const base = remoteConfig || sanitizeRemoteConfig(null);
+  const custom = await loadCustomSites();
+  const sites = {
+    ...base.sites,
+    extraMangaDomains: [...(base.sites.extraMangaDomains || [])],
+    extraNovelDomains: [...(base.sites.extraNovelDomains || [])],
+    readerSelectors: { ...(base.sites.readerSelectors || {}) },
+    novelSelectors: { ...(base.sites.novelSelectors || {}) }
+  };
+  for (const entry of custom) {
+    const list = entry.type === 'novel' ? sites.extraNovelDomains : sites.extraMangaDomains;
+    if (!list.includes(entry.domain)) list.push(entry.domain);
+    if (entry.selector) {
+      if (entry.type === 'novel') sites.novelSelectors[entry.domain] = entry.selector;
+      else sites.readerSelectors[entry.domain] = entry.selector;
+    }
+  }
+  return { config: { ...base, sites }, url: REMOTE_CONFIG_URL };
 }
 
 function keyAccount(id) { return 'key:' + id; }
@@ -553,6 +624,118 @@ async function handleProfileGet(msg) {
 }
 
 // ---------------------------------------------------------------------------
+// Whole-page website text translation (menus, buttons, descriptions, chapter
+// lists) — independent from manga/novel pipelines and memory.
+
+async function loadSiteCache() {
+  try {
+    const data = await browser.storage.local.get(STORE_SITE_CACHE);
+    const cache = data && data[STORE_SITE_CACHE];
+    return cache && typeof cache === 'object' && !Array.isArray(cache) ? cache : {};
+  } catch { return {}; }
+}
+
+function buildSiteTranslatePrompt(batch) {
+  return [
+    'Ты — профессиональный локализатор веб-сайтов. Переведи на русский язык тексты интерфейса страницы (меню, кнопки, заголовки, описания, названия глав, подписи, подсказки).',
+    'Переводи по смыслу, кратко и естественно, как в локализованном русском интерфейсе. Сохраняй имена собственные, названия произведений и бренды. Не добавляй пояснений, не пересказывай, не меняй смысл. Если строка — только число, символ, URL или уже русский текст, верни её без изменений. Каждую строку переводи отдельно, с учётом её роли в интерфейсе.',
+    'Верни только валидный JSON без markdown: {"translations":[{"id":"...","ru":"..."}]}'
+  ].join('\n') + '\n\nСТРОКИ (JSON):\n' + JSON.stringify({ items: batch });
+}
+
+async function translateSiteBatch(batch, depth = 0) {
+  const chars = batch.reduce((sum, item) => sum + item.text.length, 0);
+  const maxTokens = Math.min(4096, Math.max(600, Math.ceil(chars * 0.8 + batch.length * 14 + 220)));
+  let response;
+  try {
+    response = await callModelWithFallback(buildSiteTranslatePrompt(batch), maxTokens);
+  } catch (error) {
+    if ((error.code === 'truncated' || error.code === 'response-format') && batch.length > 1 && depth < 3) {
+      const half = Math.ceil(batch.length / 2);
+      const a = await translateSiteBatch(batch.slice(0, half), depth + 1);
+      const b = await translateSiteBatch(batch.slice(half), depth + 1);
+      return { items: [...a.items, ...b.items], route: a.route || b.route };
+    }
+    throw error;
+  }
+  let data;
+  try {
+    data = extractJsonObject(response.text);
+  } catch {
+    if (batch.length > 1 && depth < 3) {
+      const half = Math.ceil(batch.length / 2);
+      const a = await translateSiteBatch(batch.slice(0, half), depth + 1);
+      const b = await translateSiteBatch(batch.slice(half), depth + 1);
+      return { items: [...a.items, ...b.items], route: a.route || b.route };
+    }
+    throw Object.assign(new Error('Сервис вернул не JSON при переводе сайта.'), { code: 'response-format' });
+  }
+  const wanted = new Set(batch.map(item => item.id));
+  const found = new Map();
+  if (data && Array.isArray(data.translations)) {
+    for (const item of data.translations) {
+      if (!item || typeof item.id !== 'string' || !wanted.has(item.id)) continue;
+      const ru = typeof item.ru === 'string' ? item.ru.trim() : '';
+      if (!ru || found.has(item.id)) continue;
+      found.set(item.id, ru);
+    }
+  }
+  const items = batch.map(item => ({ id: item.id, ru: found.get(item.id) || item.text }));
+  return { items, route: response.routeLabel || '' };
+}
+
+async function handleSiteTranslate(msg) {
+  const rawItems = Array.isArray(msg.items) ? msg.items : [];
+  const items = [];
+  const seen = new Set();
+  for (const entry of rawItems.slice(0, 120)) {
+    if (!entry || typeof entry.id !== 'string' || typeof entry.text !== 'string') continue;
+    const text = entry.text.replace(/\s+/g, ' ').trim().slice(0, 1800);
+    if (!text || seen.has(entry.id)) continue;
+    seen.add(entry.id);
+    items.push({ id: entry.id.slice(0, 40), text });
+  }
+  if (!items.length) return { translations: [], route: '' };
+  const cache = await loadSiteCache();
+  const results = new Map();
+  const missing = [];
+  for (const item of items) {
+    const cached = cache[item.text];
+    if (typeof cached === 'string' && cached) results.set(item.id, cached);
+    else missing.push(item);
+  }
+  let route = '';
+  // Split missing strings into compact batches (<= 40 strings / 2200 chars).
+  const batches = [];
+  let current = [], size = 0;
+  for (const item of missing) {
+    if (current.length && (current.length >= 40 || size + item.text.length > 2200)) {
+      batches.push(current); current = []; size = 0;
+    }
+    current.push(item); size += item.text.length;
+  }
+  if (current.length) batches.push(current);
+  for (const batch of batches) {
+    const translated = await translateSiteBatch(batch, 0);
+    route = translated.route || route;
+    const textById = new Map(batch.map(entry => [entry.id, entry.text]));
+    for (const item of translated.items) {
+      results.set(item.id, item.ru);
+      const sourceText = textById.get(item.id);
+      if (sourceText && item.ru && item.ru.length <= 1800) cache[sourceText] = item.ru;
+    }
+  }
+  // Persist a bounded cache to speed up menus and repeated pages.
+  const keys = Object.keys(cache);
+  if (keys.length > 1500) for (const key of keys.slice(0, keys.length - 1500)) delete cache[key];
+  await browser.storage.local.set({ [STORE_SITE_CACHE]: cache }).catch(() => {});
+  return {
+    translations: items.map(item => ({ id: item.id, ru: results.get(item.id) || item.text })),
+    route
+  };
+}
+
+// ---------------------------------------------------------------------------
 // Settings, keys, memory
 
 async function handleBoot() {
@@ -587,6 +770,7 @@ async function handleBoot() {
     settings,
     keys,
     memories,
+    customSites: await loadCustomSites(),
     native,
     lastLogUrl: lastLog && typeof lastLog.url === 'string' ? lastLog.url : '',
     lastLogAt: lastLog && Number(lastLog.at) || 0,
@@ -935,6 +1119,10 @@ async function handleMessage(message) {
     case 'mt-log-upload': return handleLogUpload(message);
     case 'mt-profile-ensure': return handleProfileEnsure(message);
     case 'mt-profile-get': return handleProfileGet(message);
+    case 'mt-site-add': return handleSiteAdd(message);
+    case 'mt-site-remove': return handleSiteRemove(message);
+    case 'mt-site-list': return { sites: await loadCustomSites() };
+    case 'mt-site-translate': return handleSiteTranslate(message);
     case 'mt-memory-list': return handleMemoryList();
     case 'mt-memory-get': return handleMemoryGet(message);
     case 'mt-memory-delete': return handleMemoryDelete(message);

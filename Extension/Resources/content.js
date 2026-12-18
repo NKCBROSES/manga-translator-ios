@@ -491,6 +491,8 @@ function chapterAddress(href) {
   }
   if (domain === 'komiku.org' && /-chapter-\d+(?:[.-]\d+)?\/?$/i.test(path)) return true;
   if (domain === 'kuaikanmanhua.com' && /^\/(?:webs\/comic-next|web\/comic)\/\d+\/?$/.test(path)) return true;
+  if ((domain === 'm.ac.qq.com' || domain.endsWith('.ac.qq.com') || domain === 'ac.qq.com') &&
+      /\/(?:chapter\/index\/id\/\d+\/cid\/\d+|ComicView\/index\/id\/\d+\/cid\/\d+)/i.test(path)) return true;
   if (/\/(?:chapters?|episodes?|chapitre|cap[ií]tulo|capitolo)[-_]?(?:list|index|archive)s?(?:\/|$)/i.test(path)) return null;
   if (/\/(?:chapters?|chapitre|cap[ií]tulo|capitolo|bab|episodes?|episodio|ch)[-_.\/]\d|\/(?:read(?:er)?|viewer)\/.+|\/novel\/\d+\/\d+|\/works\/\d+\/episodes\/\d+|\/(?:n|k)\d{4}[a-z]+\/\d+/i.test(path)) return true;
   // Page-index readers without the word "chapter": /read/<id>/<page>,
@@ -524,7 +526,9 @@ const READER_SELECTORS = {
   'asuracomic.net': '#readerarea img',
   'asurascans.com': '#readerarea img',
   'mangaread.org': '.reading-content img,img.wp-manga-chapter-img',
-  'www.mangaread.org': '.reading-content img,img.wp-manga-chapter-img'
+  'www.mangaread.org': '.reading-content img,img.wp-manga-chapter-img',
+  'm.ac.qq.com': '#comicContain img, .comic-pic-list-all img, img[data-pid]',
+  'ac.qq.com': '#comicContain img, .comic-pic-list-all img, #comicContain li > img'
 };
 const BUILTIN_READER_SELECTOR = READER_SELECTORS[DOMAIN] || READER_SELECTORS[DOMAIN.split('.').slice(-2).join('.')] || '';
 const BASE_MANGA_SELECTOR =
@@ -557,6 +561,9 @@ function applyContentConfig(config) {
   const selectors = sites.readerSelectors && typeof sites.readerSelectors === 'object' ? sites.readerSelectors : {};
   const remoteReader = selectors[DOMAIN] || selectors[DOMAIN.split('.').slice(-2).join('.')] || '';
   if (typeof remoteReader === 'string' && remoteReader.trim()) READER_SELECTOR = remoteReader.trim();
+  const novelSelectors = sites.novelSelectors && typeof sites.novelSelectors === 'object' ? sites.novelSelectors : {};
+  const remoteNovel = novelSelectors[DOMAIN] || novelSelectors[DOMAIN.split('.').slice(-2).join('.')] || '';
+  if (typeof remoteNovel === 'string' && remoteNovel.trim()) CUSTOM_NOVEL_SELECTOR = remoteNovel.trim();
   if (typeof sites.mangaSelector === 'string' && sites.mangaSelector.trim()) CUSTOM_MANGA_SELECTOR = sites.mangaSelector.trim();
   if (typeof sites.novelSelector === 'string' && sites.novelSelector.trim()) CUSTOM_NOVEL_SELECTOR = sites.novelSelector.trim();
 }
@@ -593,6 +600,7 @@ function readerControlSignals() {
 function readerContainerHit() {
   return Boolean(document.querySelector(
     '.wp-manga-chapter-img,[data-image-paged],.reading-content,.chapter-images,.container-chapter-reader,.reader-area,.viewer-area,' +
+    '#comicContain img,.comic-pic-list-all img,img[data-pid],' +
     '[id*="reader"] img,[class*="reader"] img,[id*="viewer"] img,[class*="viewer"] img,[class*="chapter"] img,[id*="chapter"] img,[data-reader] img,[data-chapter] img'
   ));
 }
@@ -610,6 +618,13 @@ function chapterDetected() {
   if (headingChapterTitle() || pageTitleChapter()) return true;
   if (readerContainerHit()) return true;
   if (readerPageGuess()) return true;
+  // Custom site selectors added by the user: a matching reader/content block
+  // means this is a chapter page even when the URL has an unusual shape.
+  for (const selector of [CUSTOM_MANGA_SELECTOR, CUSTOM_NOVEL_SELECTOR]) {
+    if (!selector) continue;
+    try { if (document.querySelector(selector)) return true; } catch { /* invalid custom selector */ }
+  }
+  try { if (READER_SELECTOR && document.querySelector(READER_SELECTOR)) return true; } catch { /* ignore */ }
   // Page index in URL even without the word "chapter" (query style ?page=3 on
   // a generic viewer or /p/2 path).
   try {
@@ -664,7 +679,9 @@ function comicImages(includePending = false) {
   const collect = (list, pending) => [...list].filter(img => img instanceof HTMLImageElement && visible(img) &&
     (isComicPage(img) || (pending && hasDeferredImage(img))) && img.getBoundingClientRect().width >= 160 &&
     !img.closest('nav,header,footer,aside,[role=navigation],.comments,.recommendations'));
-  const strong = collect(document.querySelectorAll(selector), includePending);
+  let selectorNodes = [];
+  try { selectorNodes = document.querySelectorAll(selector); } catch { selectorNodes = []; }
+  const strong = collect(selectorNodes, includePending);
   if (strong.length || pepper || READER_SELECTOR) return strong;
   // Lazy/obscure selectors: accept page-like images by class/id/alt/src hints.
   const hinted = collect([...document.images].filter(isPageLikeImage), includePending);
@@ -2306,6 +2323,13 @@ let tapCount = 0;
 let tapTimer = 0;
 let detectTimer = 0;
 let profileRequestedKey = '';
+let siteRecords = [];
+let siteSeenNodes = new WeakMap();
+let siteRunning = false;
+let siteAutoStarting = false;
+let siteProbeCache = { at: 0, href: '', value: false };
+const SITE_AUTO_KEY = 'mt-site-auto';
+const SITE_CJK_RE = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]/;
 
 function ui(id) {
   return shadow ? shadow.getElementById(id) : null;
@@ -2388,6 +2412,155 @@ async function sendLogFromMenu() {
 }
 
 // ---------------------------------------------------------------------------
+// Whole-page website translation (menus, buttons, descriptions, chapter lists).
+// It only replaces text-node values in place, preserving CSS/layout, and never
+// touches images or the manga overlay pipeline.
+
+function siteTextNeedsTranslation(raw) {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed || trimmed.length > 2000) return false;
+  if (!/\p{L}/u.test(trimmed)) return false;
+  if (/^(?:https?:\/\/|www\.|mailto:|\+?\d[\d\s().-]{5,})/i.test(trimmed)) return false;
+  if (SITE_CJK_RE.test(trimmed)) return true;
+  const letters = (trimmed.match(/\p{L}/gu) || []).length || 1;
+  const cyr = (trimmed.match(/[А-Яа-яЁё]/g) || []).length;
+  if (cyr / letters > 0.35) return false;
+  return /[A-Za-z]/.test(trimmed);
+}
+
+function siteElementSkipped(el) {
+  if (!el) return true;
+  return Boolean(el.closest('script,style,noscript,template,svg,canvas,textarea,input,select,option,code,pre,[contenteditable="true"],[translate="no"],.notranslate,#manga-translate-host'));
+}
+
+function siteElementVisible(el, cache) {
+  let cached = cache.get(el);
+  if (cached !== undefined) return cached;
+  let visibleOk = false;
+  try {
+    if (!el.closest('[hidden],[aria-hidden="true"]')) {
+      const style = getComputedStyle(el);
+      visibleOk = style.display !== 'none' && style.visibility !== 'hidden' && el.getClientRects().length > 0;
+    }
+  } catch { visibleOk = false; }
+  cache.set(el, visibleOk);
+  return visibleOk;
+}
+
+function collectSiteSegments(limit = Infinity) {
+  if (!document.body) return [];
+  const records = [];
+  const visibility = new Map();
+  const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, null);
+  let node;
+  while ((node = walker.nextNode())) {
+    if (records.length >= limit) break;
+    if (siteSeenNodes.has(node)) continue;
+    const raw = node.nodeValue || '';
+    if (!siteTextNeedsTranslation(raw)) continue;
+    const parent = node.parentElement;
+    if (!parent || siteElementSkipped(parent) || !siteElementVisible(parent, visibility)) continue;
+    const trimmed = raw.trim();
+    const leadMatch = raw.match(/^\s*/);
+    const trailMatch = raw.match(/\s*$/);
+    records.push({
+      node, original: raw,
+      key: trimmed.replace(/\s+/g, ' '),
+      lead: leadMatch ? leadMatch[0] : '',
+      trail: trailMatch ? trailMatch[0] : ''
+    });
+  }
+  return records;
+}
+
+function siteTranslatable() {
+  const now = performance.now();
+  if (siteProbeCache.href === location.href && now - siteProbeCache.at < 900) return siteProbeCache.value;
+  const found = collectSiteSegments(1).length > 0;
+  siteProbeCache = { at: now, href: location.href, value: found };
+  return found;
+}
+
+function siteAutoForOrigin() {
+  try { return sessionStorage.getItem(SITE_AUTO_KEY) === location.origin; } catch { return false; }
+}
+
+function clearSiteAuto() {
+  try { sessionStorage.removeItem(SITE_AUTO_KEY); } catch { /* ignore */ }
+}
+
+function restoreSiteText() {
+  for (const record of siteRecords) {
+    try {
+      if (record.node && record.node.parentNode) record.node.nodeValue = record.original;
+      else if (record.node) record.node.nodeValue = record.original;
+    } catch { /* node gone */ }
+  }
+  siteRecords = [];
+  siteSeenNodes = new WeakMap();
+  siteProbeCache = { at: 0, href: '', value: false };
+}
+
+async function startSiteTranslation(job, options = {}) {
+  if (siteRunning) return;
+  siteRunning = true;
+  try {
+    const records = collectSiteSegments();
+    if (!records.length) {
+      if (!options.auto) notify('На странице нет текста для перевода.', 3000);
+      return;
+    }
+    try { sessionStorage.setItem(SITE_AUTO_KEY, location.origin); } catch { /* ignore */ }
+    const groups = new Map();
+    for (const record of records) {
+      if (!groups.has(record.key)) groups.set(record.key, []);
+      groups.get(record.key).push(record);
+    }
+    const keys = [...groups.keys()];
+    const chunks = [];
+    let current = [], size = 0;
+    for (const key of keys) {
+      if (current.length && (current.length >= 35 || size + key.length > 2000)) {
+        chunks.push(current); current = []; size = 0;
+      }
+      current.push(key); size += key.length;
+    }
+    if (current.length) chunks.push(current);
+    const total = records.length;
+    let done = 0;
+    if (!options.auto) notify('Перевод сайта · 0 из ' + total + '…', 0);
+    for (const chunk of chunks) {
+      if (job.aborted) return;
+      const response = await sendMessage({
+        type: 'mt-site-translate',
+        items: chunk.map((text, i) => ({ id: 's' + i, text }))
+      }, 65_000);
+      const map = new Map((response.translations || []).map(item => [item.id, item.ru]));
+      for (let i = 0; i < chunk.length; i++) {
+        const key = chunk[i];
+        let ru = map.get('s' + i);
+        if (!ru || !String(ru).trim()) ru = key;
+        ru = String(ru).trim();
+        for (const record of groups.get(key) || []) {
+          if (!record.node) continue;
+          record.node.nodeValue = record.lead + ru + record.trail;
+          siteSeenNodes.set(record.node, true);
+          siteRecords.push(record);
+          done++;
+        }
+      }
+      notify('Перевод сайта · ' + done + ' из ' + total + '…', 0);
+    }
+    if (!job.aborted) {
+      siteProbeCache = { at: 0, href: '', value: false };
+      notify('Сайт переведён: ' + done + ' фрагм. ' + (options.auto ? 'Текст сайта переводится автоматически.' : 'Изображения не тронуты.'), 4500);
+    }
+  } finally {
+    siteRunning = false;
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Notifications and menu
 
 function notify(text, ms = 3500) {
@@ -2401,9 +2574,10 @@ function notify(text, ms = 3500) {
 
 function menuStatusText() {
   if (busy) return 'Идёт перевод…';
-  if (pageMode === 'manga') return 'Найдена глава: манга / комикс.';
-  if (pageMode === 'novel') return 'Найдена глава: новелла.';
-  return 'Глава не найдена. Откройте страницу главы.';
+  if (pageMode === 'manga') return 'Найдена глава: манга / комикс. Кнопка переводит мангу.';
+  if (pageMode === 'novel') return 'Найдена глава: новелла. Кнопка переводит текст главы.';
+  if (siteRecords.length || siteTranslatable()) return 'Страница сайта. Кнопка переводит текст сайта, не трогая картинки.';
+  return 'Глава не найдена. Откройте страницу главы или добавьте сайт в настройках расширения.';
 }
 
 function renderUnplaced() {
@@ -2420,6 +2594,8 @@ function openMenu() {
   if (status) status.textContent = menuStatusText();
   const single = ui('mt-single');
   if (single) single.hidden = busy || pageMode !== 'manga';
+  const site = ui('mt-site');
+  if (site) site.hidden = busy || !(siteTranslatable() || siteRecords.length > 0);
   const stop = ui('mt-stop');
   if (stop) stop.hidden = !busy;
   renderUnplaced();
@@ -2991,6 +3167,8 @@ function showOriginal() {
   if (currentAbort) currentAbort.aborted = true;
   clearAllOverlays();
   restoreNovel();
+  restoreSiteText();
+  clearSiteAuto();
   processed = new Map();
   unplacedItems = [];
   closeMenu();
@@ -3007,8 +3185,10 @@ async function startTranslation(options = {}) {
     return;
   }
   pageMode = detectPageMode();
-  if (!pageMode) {
-    if (!options.auto) notify('Глава не найдена. Откройте страницу главы манги или новеллы.', 4000);
+  const siteOnly = Boolean(options.site);
+  const useSite = siteOnly || !pageMode;
+  if (useSite && !siteTranslatable() && siteRecords.length === 0) {
+    if (!options.auto) notify('Глава или текст для перевода не найдены. Откройте страницу главы или добавьте сайт в настройках расширения.', 4500);
     return;
   }
   const job = { aborted: false };
@@ -3017,7 +3197,8 @@ async function startTranslation(options = {}) {
   button.setAttribute('aria-busy', 'true');
   closeMenu();
   try {
-    if (pageMode === 'manga') await translateManga(job, options);
+    if (useSite) await startSiteTranslation(job, options);
+    else if (pageMode === 'manga') await translateManga(job, options);
     else await translateNovel(job);
   } catch (error) {
     notify((error && error.message) || 'Не удалось выполнить перевод.', 6000);
@@ -3033,6 +3214,7 @@ async function startTranslation(options = {}) {
 function stopTranslation() {
   stopFollowing();
   if (currentAbort) currentAbort.aborted = true;
+  clearSiteAuto();
   notify('Останавливаю после текущего запроса…', 3000);
   closeMenu();
 }
@@ -3043,17 +3225,31 @@ function stopTranslation() {
 function refreshMode() {
   for (const img of processed.keys()) if (!img.isConnected) processed.delete(img);
   pageMode = detectPageMode();
-  const supported = pageSupported() && !isRussianPage();
+  const russian = isRussianPage();
+  const siteAuto = siteAutoForOrigin();
+  const hasSiteText = !russian && (siteTranslatable() || siteRecords.length > 0 || siteAuto);
+  const supported = (pageSupported() && !russian) || hasSiteText;
   if (!button) return;
   if (supported) {
     button.hidden = false;
     placeButton();
     // Build the series profile (Wikipedia + model genre/term knowledge) while
     // the reader is still on the page, so the first translation already uses it.
-    requestSeriesProfile();
+    if (pageMode === 'manga' || pageMode === 'novel') requestSeriesProfile();
     // Paginated readers change <img src> / URL without scrolling: react to
     // DOM mutations immediately instead of waiting for the timer tick.
     if (autoFollow) followTick();
+    // Website translation (non-Russian sites): newly injected SPA text is
+    // translated automatically once the user enabled site translation.
+    if (siteAuto && !pageMode && !busy && !siteRunning && !siteAutoStarting && menu && menu.hidden && siteTranslatable()) {
+      siteAutoStarting = true;
+      setTimeout(() => {
+        siteAutoStarting = false;
+        if (!busy && !siteRunning && siteAutoForOrigin() && !detectPageMode() && siteTranslatable()) {
+          startTranslation({ site: true, auto: true }).catch(error => traceDiag('Авто-перевод сайта: ' + ((error && error.message) || error)));
+        }
+      }, 300);
+    }
   } else {
     button.hidden = true;
     if (menu && !menu.hidden) closeMenu();
@@ -3148,6 +3344,7 @@ function buildUi() {
     <output id="mt-menu-status"></output>
     <details id="mt-unplaced" hidden><summary>Реплики без точной позиции</summary><div id="mt-unplaced-list"></div></details>
     <button id="mt-single" type="button" hidden>Перевести текущую страницу</button>
+    <button id="mt-site" type="button" hidden>Перевести текст сайта</button>
     <button id="mt-stop" type="button" hidden>Остановить перевод</button>
     <button id="mt-test-ocr" type="button">Проверить OCR на устройстве</button>
     <details id="mt-diag"><summary>Диагностика</summary><button id="mt-send-log" type="button">Отправить лог</button><output id="mt-log-url"></output><pre id="mt-diag-text"></pre></details>
@@ -3160,6 +3357,7 @@ function buildUi() {
   menu = ui('mt-menu');
   ui('mt-version').textContent = (browser.runtime.getManifest && browser.runtime.getManifest().version) || '';
   ui('mt-single').addEventListener('click', event => { if (event.isTrusted) startTranslation({ single: true }); });
+  ui('mt-site').addEventListener('click', event => { if (event.isTrusted) startTranslation({ site: true }); });
   ui('mt-stop').addEventListener('click', event => { if (event.isTrusted) stopTranslation(); });
   ui('mt-original').addEventListener('click', event => { if (event.isTrusted) showOriginal(); });
   ui('mt-close').addEventListener('click', event => { if (event.isTrusted) closeMenu(); });
@@ -3194,6 +3392,7 @@ async function initContent() {
       traceDiag('Авто-перевод восстановлен после перелистывания');
     }
   } catch { /* ignore */ }
+  if (siteAutoForOrigin() && !pageMode) traceDiag('Авто-перевод сайта включён для ' + location.origin);
   traceDiag('Режим страницы: ' + (pageMode || 'глава не найдена'));
   bindButton();
   addEventListener('resize', placeButton);

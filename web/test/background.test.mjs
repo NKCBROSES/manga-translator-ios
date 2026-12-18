@@ -376,6 +376,50 @@ test('background: HTTP 413 from one provider falls back to the next provider', a
   assert.ok(calls.some(url => url.includes('api.groq.com')), 'Groq was tried after Gemini 413');
 });
 
+test('background: custom sites are stored/merged into config and site translation is cached', async () => {
+  const bg = createSandbox();
+  let providerCalls = 0;
+  bg.setFetch(async (url, options) => {
+    if (String(url).includes('remote/config.json')) return new Response('{}', { status: 500 });
+    if (String(url).includes('api.groq.com')) {
+      providerCalls++;
+      const body = JSON.parse(options.body);
+      const prompt = body.messages[0].content;
+      const marker = 'СТРОКИ (JSON):\n';
+      const start = prompt.indexOf(marker) + marker.length;
+      const items = JSON.parse(prompt.slice(start)).items;
+      const translations = items.map(item => ({ id: item.id, ru: 'RU: ' + item.text }));
+      return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ translations }) }, finish_reason: 'stop' }] }), {
+        status: 200, headers: { 'content-type': 'application/json' }
+      });
+    }
+    return new Response('{}', { status: 500 });
+  });
+  const added = await bg.send({ type: 'mt-site-add', domain: 'www.Example.org', siteType: 'manga', selector: '.reader img' });
+  assert.equal(added.sites[0].domain, 'example.org');
+  await bg.send({ type: 'mt-site-add', domain: 'novels.example.org', siteType: 'novel' });
+  const boot = await bg.send({ type: 'mt-boot' });
+  assert.equal(boot.customSites.length, 2);
+  const cfg = await bg.send({ type: 'mt-config-get' });
+  assert.ok(cfg.config.sites.extraMangaDomains.includes('example.org'));
+  assert.ok(cfg.config.sites.extraNovelDomains.includes('novels.example.org'));
+  assert.equal(cfg.config.sites.readerSelectors['example.org'], '.reader img');
+  await bg.send({ type: 'mt-key-add', provider: 'groq', key: 'gsk_fake_key_for_site_test_12345' });
+  const first = await bg.send({
+    type: 'mt-site-translate', items: [{ id: 'a', text: 'Глава 1' }, { id: 'b', text: 'Read now' }]
+  });
+  assert.equal(first.translations.find(item => item.id === 'a').ru, 'RU: Глава 1');
+  assert.equal(first.translations.find(item => item.id === 'b').ru, 'RU: Read now');
+  const callsAfterFirst = providerCalls;
+  const second = await bg.send({
+    type: 'mt-site-translate', items: [{ id: 'a', text: 'Глава 1' }, { id: 'b', text: 'Read now' }]
+  });
+  assert.equal(second.translations.length, 2);
+  assert.equal(providerCalls, callsAfterFirst, 'cached site strings are reused without a new model call');
+  const removed = await bg.send({ type: 'mt-site-remove', domain: 'example.org' });
+  assert.equal(removed.sites.some(site => site.domain === 'example.org'), false);
+});
+
 test('background: errors are reported clearly (no keys, auth failure, native OCR)', async () => {
   const bg = createSandbox();
   await assert.rejects(bg.send({

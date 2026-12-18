@@ -17,8 +17,11 @@
     "titleFont": "Arial"
   },
   "sites": {
-    "readerSelectors": {},
-    "extraMangaDomains": [],
+    "readerSelectors": {
+      "m.ac.qq.com": "#comicContain img, .comic-pic-list-all img, img[data-pid]",
+      "ac.qq.com": "#comicContain img, .comic-pic-list-all img, #comicContain li > img"
+    },
+    "extraMangaDomains": ["m.ac.qq.com", "ac.qq.com"],
     "extraNovelDomains": []
   },
   "providers": {},

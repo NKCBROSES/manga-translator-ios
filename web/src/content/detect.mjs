@@ -24,6 +24,8 @@ function chapterAddress(href) {
   }
   if (domain === 'komiku.org' && /-chapter-\d+(?:[.-]\d+)?\/?$/i.test(path)) return true;
   if (domain === 'kuaikanmanhua.com' && /^\/(?:webs\/comic-next|web\/comic)\/\d+\/?$/.test(path)) return true;
+  if ((domain === 'm.ac.qq.com' || domain.endsWith('.ac.qq.com') || domain === 'ac.qq.com') &&
+      /\/(?:chapter\/index\/id\/\d+\/cid\/\d+|ComicView\/index\/id\/\d+\/cid\/\d+)/i.test(path)) return true;
   if (/\/(?:chapters?|episodes?|chapitre|cap[ií]tulo|capitolo)[-_]?(?:list|index|archive)s?(?:\/|$)/i.test(path)) return null;
   if (/\/(?:chapters?|chapitre|cap[ií]tulo|capitolo|bab|episodes?|episodio|ch)[-_.\/]\d|\/(?:read(?:er)?|viewer)\/.+|\/novel\/\d+\/\d+|\/works\/\d+\/episodes\/\d+|\/(?:n|k)\d{4}[a-z]+\/\d+/i.test(path)) return true;
   // Page-index readers without the word "chapter": /read/<id>/<page>,
@@ -57,7 +59,9 @@ const READER_SELECTORS = {
   'asuracomic.net': '#readerarea img',
   'asurascans.com': '#readerarea img',
   'mangaread.org': '.reading-content img,img.wp-manga-chapter-img',
-  'www.mangaread.org': '.reading-content img,img.wp-manga-chapter-img'
+  'www.mangaread.org': '.reading-content img,img.wp-manga-chapter-img',
+  'm.ac.qq.com': '#comicContain img, .comic-pic-list-all img, img[data-pid]',
+  'ac.qq.com': '#comicContain img, .comic-pic-list-all img, #comicContain li > img'
 };
 const BUILTIN_READER_SELECTOR = READER_SELECTORS[DOMAIN] || READER_SELECTORS[DOMAIN.split('.').slice(-2).join('.')] || '';
 const BASE_MANGA_SELECTOR =
@@ -90,6 +94,9 @@ function applyContentConfig(config) {
   const selectors = sites.readerSelectors && typeof sites.readerSelectors === 'object' ? sites.readerSelectors : {};
   const remoteReader = selectors[DOMAIN] || selectors[DOMAIN.split('.').slice(-2).join('.')] || '';
   if (typeof remoteReader === 'string' && remoteReader.trim()) READER_SELECTOR = remoteReader.trim();
+  const novelSelectors = sites.novelSelectors && typeof sites.novelSelectors === 'object' ? sites.novelSelectors : {};
+  const remoteNovel = novelSelectors[DOMAIN] || novelSelectors[DOMAIN.split('.').slice(-2).join('.')] || '';
+  if (typeof remoteNovel === 'string' && remoteNovel.trim()) CUSTOM_NOVEL_SELECTOR = remoteNovel.trim();
   if (typeof sites.mangaSelector === 'string' && sites.mangaSelector.trim()) CUSTOM_MANGA_SELECTOR = sites.mangaSelector.trim();
   if (typeof sites.novelSelector === 'string' && sites.novelSelector.trim()) CUSTOM_NOVEL_SELECTOR = sites.novelSelector.trim();
 }
@@ -126,6 +133,7 @@ function readerControlSignals() {
 function readerContainerHit() {
   return Boolean(document.querySelector(
     '.wp-manga-chapter-img,[data-image-paged],.reading-content,.chapter-images,.container-chapter-reader,.reader-area,.viewer-area,' +
+    '#comicContain img,.comic-pic-list-all img,img[data-pid],' +
     '[id*="reader"] img,[class*="reader"] img,[id*="viewer"] img,[class*="viewer"] img,[class*="chapter"] img,[id*="chapter"] img,[data-reader] img,[data-chapter] img'
   ));
 }
@@ -143,6 +151,13 @@ function chapterDetected() {
   if (headingChapterTitle() || pageTitleChapter()) return true;
   if (readerContainerHit()) return true;
   if (readerPageGuess()) return true;
+  // Custom site selectors added by the user: a matching reader/content block
+  // means this is a chapter page even when the URL has an unusual shape.
+  for (const selector of [CUSTOM_MANGA_SELECTOR, CUSTOM_NOVEL_SELECTOR]) {
+    if (!selector) continue;
+    try { if (document.querySelector(selector)) return true; } catch { /* invalid custom selector */ }
+  }
+  try { if (READER_SELECTOR && document.querySelector(READER_SELECTOR)) return true; } catch { /* ignore */ }
   // Page index in URL even without the word "chapter" (query style ?page=3 on
   // a generic viewer or /p/2 path).
   try {
@@ -197,7 +212,9 @@ function comicImages(includePending = false) {
   const collect = (list, pending) => [...list].filter(img => img instanceof HTMLImageElement && visible(img) &&
     (isComicPage(img) || (pending && hasDeferredImage(img))) && img.getBoundingClientRect().width >= 160 &&
     !img.closest('nav,header,footer,aside,[role=navigation],.comments,.recommendations'));
-  const strong = collect(document.querySelectorAll(selector), includePending);
+  let selectorNodes = [];
+  try { selectorNodes = document.querySelectorAll(selector); } catch { selectorNodes = []; }
+  const strong = collect(selectorNodes, includePending);
   if (strong.length || pepper || READER_SELECTOR) return strong;
   // Lazy/obscure selectors: accept page-like images by class/id/alt/src hints.
   const hinted = collect([...document.images].filter(isPageLikeImage), includePending);

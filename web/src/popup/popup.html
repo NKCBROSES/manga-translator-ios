@@ -60,6 +60,20 @@
     </section>
 
     <section>
+      <h2>Свои сайты</h2>
+      <p class="hint">Если расширение не узнаёт сайт с мангой или новеллой — добавьте его домен вручную. Для манги можно указать CSS-селектор картинок страниц (например <code>.reader img</code>), но обычно хватает просто домена.</p>
+      <ul id="site-list" class="list"></ul>
+      <label>Адрес или домен <input id="site-domain" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="example.com"></label>
+      <label>Тип <select id="site-type">
+        <option value="manga">Манга / манхва / маньхуа (картинки)</option>
+        <option value="novel">Новелла (текст)</option>
+      </select></label>
+      <label>CSS-селектор (необязательно) <input id="site-selector" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder=".reading-content img, #chapter-content"></label>
+      <button id="site-add" type="button" class="primary">Добавить сайт</button>
+      <output id="site-status"></output>
+    </section>
+
+    <section>
       <h2>Память серий</h2>
       <p class="hint">Имена, термины, род персонажей и пересказ глав копятся автоматически и подставляются в следующие главы — даже если вернуться к серии через недели.</p>
       <ul id="memory-list" class="list"></ul>
