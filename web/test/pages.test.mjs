@@ -7,6 +7,7 @@ import { planBands, mapBandLine, clusterFreeLines, joinLines, buildBlocks, dedup
 import { letteringBlocks } from '../src/content/lettering.mjs';
 import { findBubbles, enclosedInk, pointInPolygon } from '../src/content/bubbles.mjs';
 import { fitText, sourceCaps, sourceMetrics, brushLettering } from '../src/content/render.mjs';
+import { serializeMarkedParagraph, tokenizeMarkedText, stripMarkers, hasFormattingTokens } from '../src/content/markup.mjs';
 
 test('long webtoon strips are split into overlapping bands', () => {
   const normal = planBands(800, 1200);
@@ -193,6 +194,64 @@ test('typesetting preserves original size, alignment and lettering style', () =>
   assert.ok(freeLeftAlign);
   assert.equal(freeLeftAlign.anchor, 'start');
   assert.ok(freeLeftAlign.runs.every(run => Math.abs(run.left - 100) < 1e-6), 'left-aligned caption keeps its left edge');
+});
+
+function fakeTextNode(value) {
+  return { nodeType: 3, nodeValue: value };
+}
+
+function fakeElement(tag, attrs, children) {
+  const node = {
+    nodeType: 1, tagName: tag.toUpperCase(),
+    attributes: (attrs || []).map(([name, value]) => ({ name, value })),
+    childNodes: children || []
+  };
+  Object.defineProperty(node, 'textContent', {
+    get() {
+      return node.childNodes.map(child => child.nodeType === 3 ? child.nodeValue : child.textContent).join('');
+    }
+  });
+  return node;
+}
+
+test('novel inline formatting survives translation via markers', () => {
+  const paragraph = fakeElement('p', [], [
+    fakeTextNode('I '),
+    fakeElement('em', [], [fakeTextNode('thought')]),
+    fakeTextNode(' you had '),
+    fakeElement('strong', [], [fakeTextNode('already gone')]),
+    fakeTextNode('. '),
+    fakeElement('a', [['href', '/x'], ['id', 'dup'], ['class', 'lnk']], [fakeTextNode('Look')]),
+    fakeTextNode(' '),
+    fakeElement('span', [], [fakeTextNode('plain')]),
+    fakeTextNode(' '),
+    fakeElement('span', [['style', 'color:red']], [fakeTextNode('red')]),
+    fakeElement('br', [], []),
+    fakeTextNode('Next   line')
+  ]);
+  const marked = serializeMarkedParagraph(paragraph);
+  assert.equal(marked.hasMarkup, true);
+  assert.equal(marked.text,
+    'I ⟦1⟧thought⟦/1⟧ you had ⟦2⟧already gone⟦/2⟧. ⟦3⟧Look⟦/3⟧ plain ⟦4⟧red⟦/4⟧⟦br⟧Next line');
+  assert.deepEqual(marked.blueprint['1'], { tag: 'em', attrs: [] });
+  assert.deepEqual(marked.blueprint['3'], { tag: 'a', attrs: [['href', '/x'], ['class', 'lnk']] });
+  assert.equal(marked.blueprint['4'].attrs[0][1], 'color:red');
+  assert.equal(marked.blueprint['5'], undefined, 'unstyled span is not wrapped in markers');
+
+  const translated = 'Я ⟦1⟧думал⟦/1⟧, что ты ⟦2⟧уже ушёл⟦/2⟧. ⟦3⟧Смотри⟦/3⟧ обычно ⟦4⟧красный⟦/4⟧⟦br⟧Дальше ⟦/9⟧строка';
+  const tokens = tokenizeMarkedText(translated);
+  assert.equal(hasFormattingTokens(tokens), true);
+  assert.deepEqual(tokens.map(token => token.type + (token.id ? ':' + token.id : '')), [
+    'text', 'open:1', 'text', 'close:1', 'text', 'open:2', 'text', 'close:2', 'text',
+    'open:3', 'text', 'close:3', 'text', 'open:4', 'text', 'close:4', 'br', 'text', 'close:9', 'text'
+  ]);
+  assert.equal(stripMarkers(translated), 'Я думал, что ты уже ушёл. Смотри обычно красныйДальше строка');
+  assert.equal(hasFormattingTokens(tokenizeMarkedText('Обычный перевод без разметки.')), false);
+
+  const plain = serializeMarkedParagraph(fakeElement('p', [], [fakeTextNode('  Just text.  ')]));
+  assert.equal(plain.hasMarkup, false);
+  assert.equal(plain.text, 'Just text.');
+  assert.equal(stripMarkers('⟦1⟧битый маркер'), 'битый маркер');
 });
 
 test('detector port still finds a synthetic white balloon with dark lettering', () => {

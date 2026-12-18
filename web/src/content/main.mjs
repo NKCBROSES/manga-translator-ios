@@ -1,6 +1,8 @@
 // Content script: floating button, in-page menu, chapter job orchestration.
 // Talks to background.js through runtime messages.
 
+import { serializeMarkedParagraph, tokenizeMarkedText, stripMarkers, hasFormattingTokens } from './markup.mjs';
+
 let settings = { sourceLanguage: 'auto', sfx: false };
 let shadow = null;
 let button = null;
@@ -498,13 +500,53 @@ function followTick() {
 // ---------------------------------------------------------------------------
 // Page translation: novel
 
+function buildMarkedFragment(marked, blueprint) {
+  const tokens = tokenizeMarkedText(marked);
+  if (!hasFormattingTokens(tokens)) return null;
+  const fragment = document.createDocumentFragment();
+  const stack = [{ node: fragment, id: null }];
+  const append = node => { stack[stack.length - 1].node.append(node); };
+  for (const token of tokens) {
+    if (token.type === 'text') {
+      append(document.createTextNode(token.text));
+      continue;
+    }
+    if (token.type === 'br') {
+      append(document.createElement('br'));
+      continue;
+    }
+    if (token.type === 'open') {
+      const spec = blueprint && blueprint[token.id];
+      if (!spec) continue;
+      const tag = /^[a-z][a-z0-9-]*$/i.test(spec.tag || '') ? spec.tag : 'span';
+      let el;
+      try { el = document.createElement(tag); } catch { continue; }
+      for (const [name, value] of spec.attrs || []) {
+        if (/^on/i.test(name) || /^id$/i.test(name)) continue;
+        try { el.setAttribute(name, value); } catch { /* ignore invalid attribute */ }
+      }
+      append(el);
+      stack.push({ node: el, id: token.id });
+      continue;
+    }
+    if (token.type === 'close') {
+      for (let i = stack.length - 1; i > 0; i--) {
+        if (stack[i].id === token.id) { stack.length = i; break; }
+      }
+    }
+  }
+  return fragment.childNodes.length ? fragment : null;
+}
+
 function replaceParagraph(record, ru) {
+  const markedFragment = record.hasMarkup ? buildMarkedFragment(ru, record.blueprint) : null;
+  const content = markedFragment || document.createTextNode(stripMarkers(ru));
   if (record.original) {
-    record.el.replaceChildren(document.createTextNode(ru));
+    record.el.replaceChildren(content);
     return;
   }
   record.original = [...record.el.childNodes];
-  record.el.replaceChildren(document.createTextNode(ru));
+  record.el.replaceChildren(content);
   record.el.dataset.mtTranslated = 'true';
 }
 
@@ -523,7 +565,13 @@ async function translateNovel(job) {
   restoreNovel();
   const paragraphs = prose();
   if (!paragraphs.length) throw new Error('Не найден текст главы.');
-  const records = paragraphs.map((el, i) => ({ el, id: 'p' + i, text: el.textContent.trim() })).filter(r => r.text.length > 0);
+  const records = paragraphs.map((el, i) => {
+    const marked = serializeMarkedParagraph(el);
+    return {
+      el, id: 'p' + i, text: marked.text, plainLength: stripMarkers(marked.text).length,
+      blueprint: marked.blueprint, hasMarkup: marked.hasMarkup
+    };
+  }).filter(r => r.plainLength > 0);
   if (!records.length) throw new Error('Не найден текст главы.');
   novelRecords = records;
   const seriesKey = seriesKeyFor({ domain: DOMAIN, pathname: location.pathname, title: document.title, mode: 'novel' });
@@ -534,11 +582,11 @@ async function translateNovel(job) {
   const chunks = [];
   let current = [], size = 0;
   for (const record of records) {
-    if (current.length && (current.length >= 36 || size + record.text.length > 2400)) {
+    if (current.length && (current.length >= 36 || size + record.plainLength > 2400)) {
       chunks.push(current); current = []; size = 0;
     }
     current.push(record);
-    size += record.text.length;
+    size += record.plainLength;
   }
   if (current.length) chunks.push(current);
   for (const chunk of chunks) {

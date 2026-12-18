@@ -57,6 +57,7 @@ let content = bundle([
   'content/detect.mjs',
   'content/pages.mjs',
   'content/render.mjs',
+  'content/markup.mjs',
   'content/main.mjs'
 ], contentHeader) + '\n})();\n';
 // Inline the OFL brush typeface used for hand-drawn / slanted lettering.
