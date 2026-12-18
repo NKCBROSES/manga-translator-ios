@@ -664,6 +664,7 @@ function currentMangaImage() {
 
 
 
+
 const OCR_BAND_ASPECT = 3.0;
 const ANALYSIS_WIDTH = 640;
 const CJK_KANA_HAN = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/;
@@ -849,9 +850,13 @@ function detectRegionsInPixels(pixels) {
   const independent = titles.filter(title => !enclosed.some(b =>
     pointInPolygon(b.polygon, title.ink.center[0], title.ink.center[1]) ||
     (b.left >= title.left && b.right <= title.right && b.top >= title.top && b.bottom <= title.bottom)));
+  // Real enclosed bubbles and paper titles win over the bare lettering rows
+  // detected inside them: that keeps the balloon contour, pixel-precise ink
+  // mask, real fill colour and slant/handwriting information.
   const base = [...enclosed, ...independent];
-  const blocks = detected.filter(a => !independent.some(b => pointInPolygon(b.polygon, a.ink.center[0], a.ink.center[1])));
-  const merged = [...blocks, ...base.filter(b => !blocks.some(a =>
+  const blocks = detected.filter(a => !base.some(b =>
+    pointInPolygon(b.polygon, a.ink.center[0], a.ink.center[1]) || pointInPolygon(a.polygon, b.ink.center[0], b.ink.center[1])));
+  const merged = [...base, ...blocks.filter(a => !base.some(b =>
     pointInPolygon(b.polygon, a.ink.center[0], a.ink.center[1]) || pointInPolygon(a.polygon, b.ink.center[0], b.ink.center[1])))];
   return merged.sort((a, b) => a.top - b.top || a.left - b.left).slice(0, 40);
 }

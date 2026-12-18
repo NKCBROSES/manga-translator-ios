@@ -2,7 +2,8 @@
 // building. All coordinates are normalized to the full page: x in [0,1] of the
 // page width, y in [0,1] of the page height, origin at the top-left.
 
-import { pointInPolygon } from './bubbles.mjs';
+import { pointInPolygon, findBubbles, findPaperTitles, enclosedInk } from './bubbles.mjs';
+import { letteringBlocks } from './lettering.mjs';
 import { normKey } from '../shared/util.mjs';
 
 const OCR_BAND_ASPECT = 3.0;
@@ -177,7 +178,7 @@ export function mapBandLine(band, line, H, W) {
 // ---------------------------------------------------------------------------
 // Region detection (ported from 0.10.0 bubbles.mjs / lettering.mjs usage)
 
-function detectRegionsInPixels(pixels) {
+export function detectRegionsInPixels(pixels) {
   const detected = letteringBlocks(pixels);
   let closed = findBubbles(pixels);
   const titles = findPaperTitles(pixels);
@@ -190,9 +191,13 @@ function detectRegionsInPixels(pixels) {
   const independent = titles.filter(title => !enclosed.some(b =>
     pointInPolygon(b.polygon, title.ink.center[0], title.ink.center[1]) ||
     (b.left >= title.left && b.right <= title.right && b.top >= title.top && b.bottom <= title.bottom)));
+  // Real enclosed bubbles and paper titles win over the bare lettering rows
+  // detected inside them: that keeps the balloon contour, pixel-precise ink
+  // mask, real fill colour and slant/handwriting information.
   const base = [...enclosed, ...independent];
-  const blocks = detected.filter(a => !independent.some(b => pointInPolygon(b.polygon, a.ink.center[0], a.ink.center[1])));
-  const merged = [...blocks, ...base.filter(b => !blocks.some(a =>
+  const blocks = detected.filter(a => !base.some(b =>
+    pointInPolygon(b.polygon, a.ink.center[0], a.ink.center[1]) || pointInPolygon(a.polygon, b.ink.center[0], b.ink.center[1])));
+  const merged = [...base, ...blocks.filter(a => !base.some(b =>
     pointInPolygon(b.polygon, a.ink.center[0], a.ink.center[1]) || pointInPolygon(a.polygon, b.ink.center[0], b.ink.center[1])))];
   return merged.sort((a, b) => a.top - b.top || a.left - b.left).slice(0, 40);
 }

@@ -3,7 +3,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { planBands, mapBandLine, clusterFreeLines, joinLines, buildBlocks, dedupeBlocks } from '../src/content/pages.mjs';
+import { planBands, mapBandLine, clusterFreeLines, joinLines, buildBlocks, dedupeBlocks, detectRegionsInPixels } from '../src/content/pages.mjs';
 import { letteringBlocks } from '../src/content/lettering.mjs';
 import { findBubbles, enclosedInk, pointInPolygon } from '../src/content/bubbles.mjs';
 import { fitText, sourceCaps, sourceMetrics, brushLettering, renderPageOverlay } from '../src/content/render.mjs';
@@ -300,6 +300,15 @@ test('cream/off-white balloons are detected as bubbles with their real fill colo
     'sampled fill matches the cream balloon: ' + bubble.background);
   const ink = enclosedInk(pixels, bubble);
   assert.ok(ink && ink.runs.length > 0, 'lettering inside the cream balloon is masked pixel-precisely');
+
+  // With both detectors firing, the real enclosed balloon (contour, pixel mask,
+  // fill colour) must replace the bare lettering rows inside it.
+  const regions = detectRegionsInPixels(pixels);
+  const chosen = regions.find(region => pointInPolygon(region.polygon, region.ink.center[0], region.ink.center[1]));
+  assert.ok(chosen, 'a region was detected for the balloon text');
+  assert.equal(chosen.letters, undefined, 'enclosed balloon wins over letteringBlocks rows');
+  assert.equal(typeof chosen.ink.slanted, 'boolean', 'enclosed ink mask carries style info');
+  assert.match(chosen.background, /^#[0-9a-f]{6}$/i);
 });
 
 test('page overlay renders bubbles, brush lettering and free captions in the original style', async () => {
