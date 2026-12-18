@@ -312,12 +312,16 @@ async function translateManga(job, options = {}) {
     return;
   }
   const total = pending.length;
+  const jobStarted = performance.now();
   traceDiag('Старт перевода: загружено страниц ' + total + ' из ' + all.length + (auto ? ' (авто)' : ''));
   let done = 0, failed = 0, jobLogSent = false;
   const seriesKey = seriesKeyFor({ domain: DOMAIN, pathname: location.pathname, title: document.title, mode: 'manga' });
   const seriesTitle = comicSeriesTitle(document.title) || document.title || DOMAIN;
   const chapterTitle = String(document.title || '').trim().slice(0, 180);
-  const BATCH = 6;
+  // Larger batches mean fewer model round-trips and more chapter context per
+  // request; the background worker still caps each model call at 48 blocks /
+  // 2600 characters and retries omitted blocks in one extra request.
+  const BATCH = 10;
   const PREP_CONCURRENCY = 2;
   const PREP_LOOKAHEAD = 10;
   // Page preparation (image download, OCR, bubble detection) runs in a small
@@ -457,10 +461,12 @@ async function translateManga(job, options = {}) {
     throw new Error('Не удалось перевести страницы. Проверьте настройки и попробуйте ещё раз.' + (logUrl ? ' Лог отправлен: ' + logUrl : ''));
   }
   const unplacedCount = unplacedItems.length;
+  const jobSeconds = ((performance.now() - jobStarted) / 1000).toFixed(1);
+  traceDiag('Перевод главы завершён: ' + done + ' стр. за ' + jobSeconds + ' с' + (unplacedCount ? ', реплик в меню: ' + unplacedCount : ''));
   if (auto) {
     if (done) notify('Перевод главы · ' + done + ' из ' + total + (unplacedCount ? ' · реплик в меню: ' + unplacedCount : ''), 3500);
   } else {
-    notify('Готово: ' + done + ' из ' + total + ' страниц' + (unplacedCount ? ' · реплик в меню: ' + unplacedCount : '') + '. Листайте дальше — новые страницы переведу сам.', 7000);
+    notify('Готово: ' + done + ' из ' + total + ' страниц за ' + jobSeconds + ' с' + (unplacedCount ? ' · реплик в меню: ' + unplacedCount : '') + '. Листайте дальше — новые страницы переведу сам.', 7000);
     if (!options.single) startFollowing();
   }
 }
@@ -578,6 +584,7 @@ async function translateNovel(job) {
   const seriesTitle = comicSeriesTitle(document.title) || document.title || DOMAIN;
   const chapterTitle = String(document.title || '').trim().slice(0, 180);
   const total = records.length;
+  const jobStarted = performance.now();
   let translated = 0;
   const chunks = [];
   let current = [], size = 0;
@@ -613,7 +620,9 @@ async function translateNovel(job) {
     notify('Перевод новеллы · ' + translated + ' из ' + total + ' абзацев' + (response.route ? ' · ' + response.route : ''), 0);
   }
   if (job.aborted) return;
-  notify('Готово: ' + translated + ' из ' + total + ' абзацев.', 5000);
+  const seconds = ((performance.now() - jobStarted) / 1000).toFixed(1);
+  traceDiag('Перевод новеллы завершён: ' + translated + ' абзацев за ' + seconds + ' с');
+  notify('Готово: ' + translated + ' из ' + total + ' абзацев за ' + seconds + ' с.', 5000);
 }
 
 // ---------------------------------------------------------------------------

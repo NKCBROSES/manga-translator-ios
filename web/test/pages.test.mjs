@@ -194,6 +194,14 @@ test('typesetting preserves original size, alignment and lettering style', () =>
   assert.ok(freeLeftAlign);
   assert.equal(freeLeftAlign.anchor, 'start');
   assert.ok(freeLeftAlign.runs.every(run => Math.abs(run.left - 100) < 1e-6), 'left-aligned caption keeps its left edge');
+  const freeRightAlign = fitText(ctx, {
+    phrase: 'Конец главы.', points: square, center: [500, 500], anchorX: 1000,
+    align: 'right', boxWidth: 600, blockHeight: 300, mustRead: 20, startSize: 30, strong: false,
+    italic: false, family: 'Trebuchet MS', stretch: 1, maxSizeFactor: 0.55, proportionList: [0.84, 0.72, 0.60], stepFactor: 1.16
+  });
+  assert.ok(freeRightAlign, 'right-aligned caption positioned on the box edge still fits');
+  assert.equal(freeRightAlign.anchor, 'end');
+  assert.ok(freeRightAlign.runs.every(run => Math.abs(run.right - 1000) < 1e-6));
 });
 
 function fakeTextNode(value) {
