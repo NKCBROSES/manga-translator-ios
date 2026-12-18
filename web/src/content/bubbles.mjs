@@ -1,6 +1,6 @@
 // Find flat, light speech balloons at a fixed analysis resolution. Page margins
 // and full-width gutters are removed before computing connected regions.
-export function findBubbles({data,width,height},threshold=234) {
+export function findBubbles({data,width,height},threshold=226) {
   const white=new Uint8Array(width*height);
   const queue=new Int32Array(white.length);
   const gutters=new Uint8Array(height);
@@ -8,9 +8,15 @@ export function findBubbles({data,width,height},threshold=234) {
     let count=0;
     for(let x=0;x<width;x++) {
       const pixel=y*width+x, i=pixel*4;
-      if(data[i]>=threshold && data[i+1]>=threshold && data[i+2]>=threshold) {white[pixel]=1;count++;}
+      // Luminance instead of "all channels >= threshold": cream/off-white
+      // balloon fills (e.g. #f3eadf) have a low blue channel but are clearly
+      // light paper and must become real bubbles, not lettering rectangles.
+      const lum=(data[i]*299+data[i+1]*587+data[i+2]*114)/1000;
+      if(lum>=threshold) {white[pixel]=1;count++;}
     }
-    if(count>width*.92) {white.fill(0,y*width,(y+1)*width);gutters[y]=1;}
+    // Only truly blank full-width rows are gutters. A lower threshold eats
+    // rows crossing a white/cream balloon together with its thin outline.
+    if(count>=width*.999) {white.fill(0,y*width,(y+1)*width);gutters[y]=1;}
   }
   for(let top=0;top<height;) {
     if(gutters[top]) {top++;continue;}
@@ -19,7 +25,7 @@ export function findBubbles({data,width,height},threshold=234) {
     if(bottom-top>=width*.15)for(let x=0;x<width;x++) {
       let count=0;
       for(let y=top;y<bottom;y++)count+=white[y*width+x];
-      if(count>(bottom-top)*.96)for(let y=top;y<bottom;y++)white[y*width+x]=0;
+      if(count>=(bottom-top)*.999)for(let y=top;y<bottom;y++)white[y*width+x]=0;
     }
     top=bottom;
   }
@@ -57,7 +63,7 @@ export function findBubbles({data,width,height},threshold=234) {
       const bands=[];
       const inset=Math.max(1,Math.round(width*.002));
       const step=Math.max(2,Math.ceil((last-first)/15));
-      let ink=0,paper=0,total=0;
+      let ink=0,paper=0,total=0,paperR=0,paperG=0,paperB=0;
       for(let offset=first+inset;offset<last-inset-1;offset+=step) {
         const until=Math.min(offset+step,last-inset-1);
         let min=0,max=width;
@@ -68,17 +74,18 @@ export function findBubbles({data,width,height},threshold=234) {
           const i=((y+top)*width+x)*4;
           const lo=Math.min(data[i],data[i+1],data[i+2]),hi=Math.max(data[i],data[i+1],data[i+2]);
           total++;
-          if(lo>=224)paper++;
+          if((lo>=205 && hi-lo<46) || lo>=224) {paper++;paperR+=data[i];paperG+=data[i+1];paperB+=data[i+2];}
           if(lo<170 && (hi-lo<48 || hi<225))ink++;
         }
         bands.push([offset+top,until+top,min,max]);
       }
-      if(bands.length<2 || paper<total*.65 || ink<Math.max(6,total*.009) || ink>total*.31)return null;
+      if(bands.length<2 || paper<total*.65 || ink<Math.max(6,total*.009) || ink>total*.33)return null;
+      const bg='#'+[paperR,paperG,paperB].map(sum=>Math.round(sum/paper).toString(16).padStart(2,'0')).join('');
       const edge=(y,x)=>[x/width,y/height];
       const lhs=bands.flatMap(([y1,y2,x])=>[edge(y1,x),edge(y2,x)]);
       const rhs=bands.flatMap(([y1,y2,,x])=>[edge(y1,x),edge(y2,x)]).reverse();
       const cropLeft=Math.min(...mins.slice(first,last)),cropRight=Math.max(...maxes.slice(first,last));
-      const item={left:cropLeft,right:cropRight,top:top+first,bottom:top+last-1,polygon:[...lhs,...rhs],background:'#ffffff'};
+      const item={left:cropLeft,right:cropRight,top:top+first,bottom:top+last-1,polygon:[...lhs,...rhs],background:bg};
       return safeToMask({data,width,height},item,true) ? item : null;
     }
     const parts=split ? [region(0,split),region(split+1,spanY)] : [];
@@ -152,7 +159,8 @@ export function findPaperTitles({data,width,height}) {
     }
     const x1=left/width,x2=(right+1)/width,y1=top/height,y2=(bottom+1)/height;
     out.push({left,right,top,bottom,polygon:[[x1,y1],[x2,y1],[x2,y2],[x1,y2]],background:'#ffffff',
-      flatTitle:true,palette,ink:{center:[(x1+x2)/2,(y1+y2)/2],height:(block.bottom-block.top+1)/height,color:palette[0]}});
+      flatTitle:true,palette,lineHeight:block.lineHeight || (block.bottom-block.top+1),
+      ink:{center:[(x1+x2)/2,(y1+y2)/2],height:(block.bottom-block.top+1)/height,color:palette[0]}});
   }
   return out;
 }
@@ -201,7 +209,7 @@ export function safeToMask({data,width,height},item,allowColor=false) {
     }
     }
   }
-  const colorSafe=allowColor && Math.min(red,green,blue)>=224;
+  const colorSafe=allowColor && Math.min(red,green,blue)>=204;
   return samples>=18 && paper/samples>=.74 &&
     ink+(colorSafe?colored:0)>=Math.max(3,samples*.005) &&
     colored/samples<=(colorSafe ? .19 : .022);
@@ -213,15 +221,22 @@ export function enclosedInk({data,width,height},bubble) {
   const {left,right,top,bottom}=bubble;
   const span=right-left+1,rows=bottom-top+1;
   const region=new Uint8Array(span*rows),queue=new Int32Array(region.length);
-  const dark=(x,y)=>{
+  // Lettering is whatever contrasts with the real bubble fill (cream/off-white
+  // bubbles must not treat their own paper as ink).
+  const bgMatch=/^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(bubble.background||'');
+  const bg=bgMatch?[parseInt(bgMatch[1],16),parseInt(bgMatch[2],16),parseInt(bgMatch[3],16)]:[255,255,255];
+  const contrastAt=(i)=>Math.max(
+    Math.abs(data[i]-bg[0]),Math.abs(data[i+1]-bg[1]),Math.abs(data[i+2]-bg[2])
+  );
+  const isInk=(x,y)=>{
     const i=(y*width+x)*4;
-    return Math.min(data[i],data[i+1],data[i+2])<232;
+    return contrastAt(i)>=42;
   };
   for(let y=0;y<rows;y++) {
     const crossings=bubble.polygon?rowCrossings(bubble.polygon,(top+y+.5)/height):null;
     let edge=0;
     for(let x=0;x<span;x++) {
-      if(!dark(left+x,top+y))continue;
+      if(!isInk(left+x,top+y))continue;
       while(crossings && edge<crossings.length && crossings[edge]<=(left+x+.5)/width)edge++;
       region[y*span+x]=!crossings || edge%2 ? 1 : 4;
     }
@@ -238,7 +253,7 @@ export function enclosedInk({data,width,height},bubble) {
     while(head<end) {
       const cell=queue[head++],x=cell%span,y=Math.floor(cell/span);
       const i=((top+y)*width+left+x)*4;
-      if(Math.min(data[i],data[i+1],data[i+2])<155)inkCount++;
+      if(contrastAt(i)>110)inkCount++;
       if(x===0||y===0||x===span-1||y===rows-1)touchesEdge=true;
       for(let dy=-1;dy<=1;dy++)for(let dx=-1;dx<=1;dx++) {
         const nextX=x+dx,nextY=y+dy;
@@ -255,14 +270,14 @@ export function enclosedInk({data,width,height},bubble) {
       const cell=queue[index],x=left+cell%span,y=top+Math.floor(cell/span);
       const i=(y*width+x)*4,r=data[i],g=data[i+1],b=data[i+2];
       region[cell]=3;
-      const lo=Math.min(r,g,b);
-      if(lo>=155)continue;
+      const d=contrastAt(i),lo=Math.min(r,g,b);
+      if(d<70)continue;
       xsum+=x;ysum+=y;count++;
       const dx=x-left,dy=y-top;
       minX=Math.min(minX,dx);maxX=Math.max(maxX,dx);
       minY=Math.min(minY,dy);maxY=Math.max(maxY,dy);
       sumX+=dx;sumY+=dy;sumXY+=dx*dy;sumYY+=dy*dy;
-      if(lo<110){coreR+=r;coreG+=g;coreB+=b;coreCount++;}
+      if(d>150){coreR+=r;coreG+=g;coreB+=b;coreCount++;}
       if(Math.max(r,g,b)-lo>35 && (r*299+g*587+b*114)/1000<145){red+=r;green+=g;blue+=b;colorCount++;}
     }
     inkTop=Math.min(inkTop,top+minY);inkBottom=Math.max(inkBottom,top+maxY);

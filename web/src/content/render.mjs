@@ -258,7 +258,8 @@ export async function renderPageOverlay(page, items, options = {}) {
   const sy = value => value * unitsY;
   for (const item of items) {
     if (!item.ru || !item.ru.trim()) continue;
-    if (!item.bubble && !(item.flat && item.background)) { unplaced.push(item); continue; }
+    const patch = item.erasePatch && typeof item.erasePatch.url === 'string' && item.erasePatch.url ? item.erasePatch : null;
+    if (!item.bubble && !(item.flat && item.background) && !patch) { unplaced.push(item); continue; }
     let points, box, center, letters = 0, flatTitle = false, ink = null, background, palette, lines = [];
     if (item.bubble) {
       const b = item.bubble;
@@ -274,7 +275,7 @@ export async function renderPageOverlay(page, items, options = {}) {
     } else {
       points = item.polygon.map(([x, y]) => [sx(x), sy(y)]);
       box = { x: sx(item.bbox.x), y: sy(item.bbox.y), w: sx(item.bbox.w), h: sy(item.bbox.h) };
-      background = item.background;
+      background = /^#[0-9a-f]{6}$/i.test(item.background || '') ? item.background : '#ffffff';
       palette = ['#161616', '#161616'];
       lines = item.lines || [];
       center = [box.x + box.w / 2, box.y + box.h / 2];
@@ -300,10 +301,11 @@ export async function renderPageOverlay(page, items, options = {}) {
       : flatTitle ? titleFont
         : item.lettering === 'serif' ? 'Georgia' : sansFont;
     const proportionList = letters ? [0.96] : [0.84, 0.72, 0.60, 0.48];
-    const sourceLineH = metrics.medianLineH ? sy(metrics.medianLineH) : 0;
+    const lineHeightNorm = metrics.medianLineH || (item.bubble && item.bubble.lineHeight ? item.bubble.lineHeight : 0);
+    const sourceLineH = lineHeightNorm ? sy(lineHeightNorm) : 0;
     // Keep close to the original lettering size instead of stretching the
-    // translation to fill the whole balloon.
-    const sourceSize = (!letters && !flatTitle && sourceLineH) ? sourceLineH * 0.95 : 0;
+    // translation to fill the whole balloon or text box.
+    const sourceSize = sourceLineH ? sourceLineH * (flatTitle ? 0.86 : 0.90) : 0;
     const align = item.bubble ? 'center' : metrics.align;
     const anchorX = align === 'left' ? box.x : align === 'right' ? box.x + box.w : center[0];
     const stretch = flatTitle && !brush ? 0.80 : 1;
@@ -334,9 +336,17 @@ export async function renderPageOverlay(page, items, options = {}) {
     if (!layout) { unplaced.push(item); continue; }
     const fontSize = layout.fontSize;
 
-    // Erase the original lettering without touching the balloon outline/art.
+    // Erase the original lettering. When the preparation stage produced a
+    // background patch (real surrounding colours, no flat boxes), use it;
+    // otherwise fall back to the SVG shapes for tests/older cached pages.
     const outline = 'M' + points.map(p => p.join(' ')).join('L') + 'Z';
-    if (item.bubble) {
+    if (patch) {
+      const image = svgEl('image', {
+        href: patch.url, x: sx(patch.x), y: sy(patch.y), width: sx(patch.w), height: sy(patch.h),
+        preserveAspectRatio: 'none'
+      });
+      layer.append(image);
+    } else if (item.bubble) {
       if (letters) {
         const pad = fontSize * 0.09;
         for (const run of layout.runs) {
@@ -379,9 +389,10 @@ export async function renderPageOverlay(page, items, options = {}) {
     }
 
     // Text color: original ink color when known, otherwise contrast with paper.
+    const inkColor = item.inkColor && /^#[0-9a-f]{6}$/i.test(item.inkColor) ? item.inkColor : '';
     let color = item.bubble
-      ? ((ink && ink.color) || (isDarkColor(background) ? '#ffffff' : '#161616'))
-      : (item.inkColor && /^#[0-9a-f]{6}$/i.test(item.inkColor) ? item.inkColor : (isDarkColor(background) ? '#ffffff' : '#161616'));
+      ? ((ink && ink.color) || inkColor || (isDarkColor(background) ? '#ffffff' : '#161616'))
+      : (inkColor || (isDarkColor(background) ? '#ffffff' : '#161616'));
     let fill = color;
     if (flatTitle && palette[0] !== palette[1]) {
       const id = 'mt-fill-' + (++overlayClipCounter);
@@ -392,6 +403,8 @@ export async function renderPageOverlay(page, items, options = {}) {
       layer.append(defs);
       fill = 'url(#' + id + ')';
     }
+    const halo = Boolean(item.halo) && !flatTitle;
+    const haloColor = isDarkColor(color) ? '#ffffff' : '#111111';
     for (const run of layout.runs) {
       const text = svgEl('text', {
         x: run.x, y: run.baseline, 'font-family': family, 'font-size': fontSize,
@@ -399,7 +412,12 @@ export async function renderPageOverlay(page, items, options = {}) {
         'text-anchor': run.anchor, fill, style: 'font:' + ctx.font + ';text-anchor:' + run.anchor + ';fill:' + fill
       });
       if (finalStretch !== 1) text.setAttribute('transform', 'translate(' + run.x + ' 0) scale(' + finalStretch + ' 1) translate(' + (-run.x) + ' 0)');
-      if (brush && finalStrong) {
+      if (halo) {
+        text.setAttribute('stroke', haloColor);
+        text.setAttribute('stroke-width', String(fontSize * 0.12));
+        text.setAttribute('stroke-linejoin', 'round');
+        text.setAttribute('paint-order', 'stroke fill');
+      } else if (brush && finalStrong) {
         text.setAttribute('stroke', color);
         text.setAttribute('stroke-width', String(fontSize * 0.043));
         text.setAttribute('stroke-linejoin', 'round');

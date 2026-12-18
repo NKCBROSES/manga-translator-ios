@@ -197,7 +197,7 @@ function detectRegionsInPixels(pixels) {
   return merged.sort((a, b) => a.top - b.top || a.left - b.left).slice(0, 40);
 }
 
-function mapRawBubble(raw, band, H) {
+function mapRawBubble(raw, band, H, bandHeightPx) {
   const span = band.to - band.from;
   const mapY = value => (band.from + value * span) / H;
   const polygon = raw.polygon.map(([x, y]) => [x, mapY(y)]);
@@ -210,6 +210,7 @@ function mapRawBubble(raw, band, H) {
   };
   if (raw.letters) bubble.letters = raw.letters;
   if (raw.light !== undefined) bubble.light = Boolean(raw.light);
+  if (raw.lineHeight && bandHeightPx) bubble.lineHeight = (raw.lineHeight / bandHeightPx) * span / H;
   if (raw.flatTitle) {
     bubble.flatTitle = true;
     bubble.palette = Array.isArray(raw.palette) ? raw.palette : ['#281518', '#281518'];
@@ -247,7 +248,7 @@ function analyzePageBubbles(sourceEl, W, H, bands) {
     for (const item of raw) {
       if (!item.ink) continue;
       let mapped;
-      try { mapped = mapRawBubble(item, band, H); } catch { continue; }
+      try { mapped = mapRawBubble(item, band, H, ah); } catch { continue; }
       const cy = mapped.ink.center[1];
       if (cy < band.top / H - 1e-6 || cy > band.bottom / H + 1e-6) continue;
       bubbles.push(mapped);
@@ -462,6 +463,192 @@ function sampleBackground(sourceEl, W, H, bbox) {
 }
 
 // ---------------------------------------------------------------------------
+// Background patches: erase original lettering with colors interpolated from
+// the surrounding pixels (no flat white/black rectangles over bubble gradients
+// or artwork). The patch is a small transparent PNG that covers only the
+// original glyph areas plus a one-pixel original-color ring.
+
+function eraseMaskRects(block) {
+  const rects = [];
+  if (block.bubble) {
+    const b = block.bubble;
+    if (b.flatTitle) {
+      rects.push([b.bbox.x, b.bbox.y, b.bbox.x + b.bbox.w, b.bbox.y + b.bbox.h]);
+    } else if (b.ink && Array.isArray(b.ink.runs)) {
+      for (const r of b.ink.runs) rects.push(r);
+    }
+    if (!rects.length && Array.isArray(block.lines)) {
+      for (const line of block.lines) rects.push([line.x, line.y, line.x + line.w, line.y + line.h]);
+    }
+  } else if (Array.isArray(block.lines) && block.lines.length) {
+    for (const line of block.lines) rects.push([line.x, line.y, line.x + line.w, line.y + line.h]);
+  }
+  if (!rects.length) {
+    const bb = block.bbox;
+    rects.push([bb.x, bb.y, bb.x + bb.w, bb.y + bb.h]);
+  }
+  return rects;
+}
+
+function attachErasePatches(sourceEl, W, H, blocks) {
+  const PATCH_MAX = 170;
+  const toHex = (r, g, b) => '#' + [r, g, b].map(v => Math.max(0, Math.min(255, Math.round(v))).toString(16).padStart(2, '0')).join('');
+  const lumOf = (r, g, b) => (r * 299 + g * 587 + b * 114) / 1000;
+  for (const block of blocks) {
+    try {
+      const rects = eraseMaskRects(block);
+      let ux1 = 1, uy1 = 1, ux2 = 0, uy2 = 0;
+      for (const [x1, y1, x2, y2] of rects) {
+        if (![x1, y1, x2, y2].every(Number.isFinite) || x2 <= x1 || y2 <= y1) continue;
+        ux1 = Math.min(ux1, x1); uy1 = Math.min(uy1, y1);
+        ux2 = Math.max(ux2, x2); uy2 = Math.max(uy2, y2);
+      }
+      if (ux2 <= ux1 || uy2 <= uy1) continue;
+      const x1 = Math.max(0, ux1 * W), y1 = Math.max(0, uy1 * H);
+      const x2 = Math.min(W, ux2 * W), y2 = Math.min(H, uy2 * H);
+      const spanX = Math.max(1, x2 - x1), spanY = Math.max(1, y2 - y1);
+      const padPx = Math.max(8, Math.min(48, Math.max(spanX * 0.04, spanY * 0.12)));
+      const rx1 = Math.max(0, x1 - padPx), ry1 = Math.max(0, y1 - padPx);
+      const rx2 = Math.min(W, x2 + padPx), ry2 = Math.min(H, y2 + padPx);
+      const fullW = rx2 - rx1, fullH = ry2 - ry1;
+      if (fullW < 4 || fullH < 4) continue;
+      const scale = Math.min(1, PATCH_MAX / Math.max(fullW, fullH));
+      const pw = Math.max(6, Math.round(fullW * scale));
+      const ph = Math.max(6, Math.round(fullH * scale));
+      const crop = document.createElement('canvas');
+      crop.width = pw; crop.height = ph;
+      const cctx = crop.getContext('2d', { willReadFrequently: true });
+      if (!cctx) continue;
+      cctx.imageSmoothingEnabled = true;
+      cctx.imageSmoothingQuality = 'high';
+      cctx.drawImage(sourceEl, rx1, ry1, fullW, fullH, 0, 0, pw, ph);
+      const imageData = cctx.getImageData(0, 0, pw, ph);
+      const orig = imageData.data;
+      crop.width = crop.height = 1;
+      const n = pw * ph;
+      const mask = new Uint8Array(n);
+      const precise = Boolean(block.bubble && block.bubble.ink && !block.bubble.letters && !block.bubble.flatTitle);
+      const dilate = precise ? 1 : 3;
+      const toPatchX = value => (value * W - rx1) / fullW * pw;
+      const toPatchY = value => (value * H - ry1) / fullH * ph;
+      for (const [mx1, my1, mx2, my2] of rects) {
+        if (![mx1, my1, mx2, my2].every(Number.isFinite) || mx2 <= mx1 || my2 <= my1) continue;
+        const ax = Math.max(0, Math.floor(toPatchX(mx1)) - dilate);
+        const bx = Math.min(pw - 1, Math.ceil(toPatchX(mx2)) + dilate);
+        const ay = Math.max(0, Math.floor(toPatchY(my1)) - dilate);
+        const by = Math.min(ph - 1, Math.ceil(toPatchY(my2)) + dilate);
+        for (let y = ay; y <= by; y++) for (let x = ax; x <= bx; x++) mask[y * pw + x] = 1;
+      }
+      const masked = [];
+      for (let i = 0; i < n; i++) if (mask[i]) masked.push(i);
+      if (!masked.length) continue;
+      // Ring of untouched pixels around the mask: colour reference + seamless edge.
+      const ring = new Uint8Array(n);
+      for (let y = 0; y < ph; y++) for (let x = 0; x < pw; x++) {
+        const i = y * pw + x;
+        if (mask[i]) continue;
+        let touches = false;
+        for (let dy = -1; dy <= 1 && !touches; dy++) for (let dx = -1; dx <= 1; dx++) {
+          const nx = x + dx, ny = y + dy;
+          if (nx < 0 || ny < 0 || nx >= pw || ny >= ph) continue;
+          if (mask[ny * pw + nx]) { touches = true; break; }
+        }
+        if (touches) ring[i] = 1;
+      }
+      let bgR = 0, bgG = 0, bgB = 0, bgCount = 0;
+      let minRing = 255, maxRing = 0;
+      for (let i = 0; i < n; i++) {
+        if (!ring[i]) continue;
+        const r = orig[i * 4], g = orig[i * 4 + 1], b = orig[i * 4 + 2];
+        bgR += r; bgG += g; bgB += b; bgCount++;
+        const l = lumOf(r, g, b);
+        if (l < minRing) minRing = l;
+        if (l > maxRing) maxRing = l;
+      }
+      if (!bgCount) { bgR = 255; bgG = 255; bgB = 255; bgCount = 1; }
+      const bg = [bgR / bgCount, bgG / bgCount, bgB / bgCount];
+      const bgLum = lumOf(bg[0], bg[1], bg[2]);
+      let inkW = 0, inkR = 0, inkG = 0, inkB = 0;
+      for (const i of masked) {
+        const r = orig[i * 4], g = orig[i * 4 + 1], b = orig[i * 4 + 2];
+        const dist = Math.max(Math.abs(r - bg[0]), Math.abs(g - bg[1]), Math.abs(b - bg[2]));
+        if (dist < 50) continue;
+        const w = dist * dist;
+        inkR += r * w; inkG += g * w; inkB += b * w; inkW += w;
+      }
+      let ink = inkW > 0 ? [inkR / inkW, inkG / inkW, inkB / inkW] : (bgLum > 128 ? [22, 22, 22] : [255, 255, 255]);
+      let inkLum = lumOf(ink[0], ink[1], ink[2]);
+      if (Math.abs(inkLum - bgLum) < 55) {
+        ink = bgLum > 128 ? [22, 22, 22] : [255, 255, 255];
+        inkLum = lumOf(ink[0], ink[1], ink[2]);
+      }
+      // Diffuse colour from the ring into the masked pixels.
+      const filled = new Uint8Array(n);
+      const fr = new Float32Array(n), fg = new Float32Array(n), fb = new Float32Array(n);
+      for (let i = 0; i < n; i++) {
+        if (mask[i]) continue;
+        filled[i] = 1;
+        fr[i] = orig[i * 4]; fg[i] = orig[i * 4 + 1]; fb[i] = orig[i * 4 + 2];
+      }
+      let remaining = masked.length;
+      const maxIter = Math.max(48, Math.max(pw, ph) * 2);
+      for (let iter = 0; iter < maxIter && remaining > 0; iter++) {
+        let changed = false;
+        for (const i of masked) {
+          if (filled[i]) continue;
+          const x = i % pw, y = (i / pw) | 0;
+          let sr = 0, sg = 0, sb = 0, c = 0;
+          for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+            if (!dx && !dy) continue;
+            const nx = x + dx, ny = y + dy;
+            if (nx < 0 || ny < 0 || nx >= pw || ny >= ph) continue;
+            const ni = ny * pw + nx;
+            if (!filled[ni]) continue;
+            sr += fr[ni]; sg += fg[ni]; sb += fb[ni]; c++;
+          }
+          if (!c) continue;
+          fr[i] = sr / c; fg[i] = sg / c; fb[i] = sb / c;
+          filled[i] = 1; remaining--; changed = true;
+        }
+        if (!changed) break;
+      }
+      const outCanvas = document.createElement('canvas');
+      outCanvas.width = pw; outCanvas.height = ph;
+      const octx = outCanvas.getContext('2d');
+      if (!octx) continue;
+      const outImage = octx.createImageData(pw, ph);
+      const out = outImage.data;
+      for (let i = 0; i < n; i++) {
+        const p = i * 4;
+        if (mask[i]) {
+          if (filled[i]) { out[p] = Math.round(fr[i]); out[p + 1] = Math.round(fg[i]); out[p + 2] = Math.round(fb[i]); }
+          else { out[p] = Math.round(ink[0]); out[p + 1] = Math.round(ink[1]); out[p + 2] = Math.round(ink[2]); }
+          out[p + 3] = 255;
+        } else if (ring[i]) {
+          out[p] = orig[p]; out[p + 1] = orig[p + 1]; out[p + 2] = orig[p + 2]; out[p + 3] = 255;
+        }
+      }
+      octx.putImageData(outImage, 0, 0);
+      const url = outCanvas.toDataURL('image/png');
+      outCanvas.width = outCanvas.height = 1;
+      block.erasePatch = { url, x: rx1 / W, y: ry1 / H, w: fullW / W, h: fullH / H };
+      const inkHex = toHex(ink[0], ink[1], ink[2]);
+      const bgHex = toHex(bg[0], bg[1], bg[2]);
+      if (block.bubble) {
+        block.bubble.background = bgHex;
+        if (!block.bubble.ink) block.bubble.ink = { center: [ux1 + (ux2 - ux1) / 2, uy1 + (uy2 - uy1) / 2], height: uy2 - uy1, runs: [], slanted: false };
+        block.bubble.ink.color = inkHex;
+      } else {
+        block.background = bgHex;
+      }
+      block.inkColor = inkHex;
+      const busy = (maxRing - minRing) > 95 || Math.abs(inkLum - bgLum) < 85;
+      block.halo = busy && (!block.bubble || (Boolean(block.bubble.letters) && !block.bubble.flatTitle));
+    } catch { /* keep the SVG fallback erasing */ }
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Full page preparation
 
 async function prepareMangaPage(img, index) {
@@ -495,14 +682,13 @@ async function prepareMangaPage(img, index) {
     for (const block of blocks) {
       if (block.bubble) continue;
       const info = sampleBackground(clean.element, W, H, block.bbox);
-      if (info.flat) {
-        block.background = info.background;
-        block.flat = true;
-        if (info.inkColor) block.inkColor = info.inkColor;
-      } else { block.textOnly = true; }
+      block.background = info.background;
+      block.flat = info.flat;
+      if (info.inkColor) block.inkColor = info.inkColor;
     }
     blocks = blocks.filter(block => block.text.trim());
     blocks.sort((a, b) => a.bbox.y - b.bbox.y || a.bbox.x - b.bbox.x);
+    attachErasePatches(clean.element, W, H, blocks);
     return {
       img, source, index, width: W, height: H,
       blocks,

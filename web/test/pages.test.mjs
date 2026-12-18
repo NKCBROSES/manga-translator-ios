@@ -116,11 +116,17 @@ function blackPixel(data, W, x, y) {
   data[i] = 20; data[i + 1] = 20; data[i + 2] = 20;
 }
 
-function syntheticBalloonPage() {
+function syntheticBalloonPage(insideFill = null) {
   // 320x240 white page with a closed dark balloon outline and three rows of letter-like bars.
   const W = 320, H = 240;
   const data = new Uint8ClampedArray(W * H * 4).fill(255);
   const left = 70, right = 249, top = 70, bottom = 179;
+  if (insideFill) {
+    for (let y = top + 1; y < bottom; y++) for (let x = left + 1; x < right; x++) {
+      const i = (y * W + x) * 4;
+      data[i] = insideFill[0]; data[i + 1] = insideFill[1]; data[i + 2] = insideFill[2];
+    }
+  }
   for (let x = left; x <= right; x++) { blackPixel(data, W, x, top); blackPixel(data, W, x, bottom); }
   for (let y = top; y <= bottom; y++) { blackPixel(data, W, left, y); blackPixel(data, W, right, y); }
   for (let row = 0; row < 3; row++) {
@@ -282,6 +288,20 @@ function collectSvg(node, tag, out = []) {
   return out;
 }
 
+test('cream/off-white balloons are detected as bubbles with their real fill colour', () => {
+  const pixels = syntheticBalloonPage([243, 234, 223]); // #f3eadf
+  const bubbles = findBubbles(pixels);
+  assert.ok(bubbles.length >= 1, 'off-white balloon is found');
+  const bubble = bubbles[0];
+  const match = /^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(bubble.background || '');
+  assert.ok(match, 'bubble background is sampled: ' + bubble.background);
+  const rgb = [parseInt(match[1], 16), parseInt(match[2], 16), parseInt(match[3], 16)];
+  assert.ok(Math.abs(rgb[0] - 243) <= 6 && Math.abs(rgb[1] - 234) <= 6 && Math.abs(rgb[2] - 223) <= 6,
+    'sampled fill matches the cream balloon: ' + bubble.background);
+  const ink = enclosedInk(pixels, bubble);
+  assert.ok(ink && ink.runs.length > 0, 'lettering inside the cream balloon is masked pixel-precisely');
+});
+
 test('page overlay renders bubbles, brush lettering and free captions in the original style', async () => {
   const parent = fakeSvgNode('div');
   parent.style = {};
@@ -359,12 +379,25 @@ test('page overlay renders bubbles, brush lettering and free captions in the ori
           bbox: { x: 0.55, y: 0.6, w: 0.35, h: 0.15 }, background: '#241e1b', light: true, letters: 24,
           ink: { center: [0.72, 0.67], height: 0.1, runs: [[0.6, 0.62, 0.85, 0.72]], slanted: false }
         }
+      },
+      {
+        text: 'HIDDEN', ru: 'Скрытый текст', kind: 'speech', flat: false, halo: true, inkColor: '#ffffff',
+        polygon: [[0.1, 0.8], [0.6, 0.8], [0.6, 0.9], [0.1, 0.9]],
+        bbox: { x: 0.1, y: 0.8, w: 0.5, h: 0.1 },
+        erasePatch: { url: 'data:image/png;base64,iVBORw0KGgo=', x: 0.08, y: 0.78, w: 0.54, h: 0.14 }
       }
     ];
     const result = await renderPageOverlay({ img, source: img.currentSrc, index: 0, width: 900, height: 1457 }, items, { sfx: false });
-    assert.equal(result.placed, 4, 'all four blocks are typeset; unplaced: ' + JSON.stringify((result.unplaced || []).map(item => item.ru)));
+    assert.equal(result.placed, 5, 'all five blocks are typeset; unplaced: ' + JSON.stringify((result.unplaced || []).map(item => item.ru)));
     assert.deepEqual(result.unplaced, []);
     assert.ok(result.svg && result.svg.parentNode === parent, 'overlay is mounted on the page');
+    const patchImage = collectSvg(result.svg, 'image')[0];
+    assert.ok(patchImage, 'prepared background patch is drawn over the original lettering');
+    assert.equal(patchImage.getAttribute('href'), 'data:image/png;base64,iVBORw0KGgo=');
+    const haloText = collectSvg(result.svg, 'text').find(node =>
+      node.getAttribute('fill') === '#ffffff' && node.getAttribute('stroke') === '#111111');
+    assert.ok(haloText, 'text over busy art gets a contrasting outline instead of a solid box');
+    assert.equal(haloText.getAttribute('paint-order'), 'stroke fill');
 
     const texts = collectSvg(result.svg, 'text');
     assert.ok(texts.length >= 4);
