@@ -703,7 +703,7 @@ function blobToDataUrl(blob) {
 function pageFetchImage(url) {
   return (async () => {
     const controller = typeof AbortController === 'function' ? new AbortController() : null;
-    const timer = controller ? setTimeout(() => controller.abort(), 5000) : null;
+    const timer = controller ? setTimeout(() => controller.abort(), 4000) : null;
     try {
       // Page-context CORS fetch: the image is usually already in the browser cache.
       const response = await fetch(url, { mode: 'cors', credentials: 'omit', signal: controller ? controller.signal : undefined });
@@ -719,7 +719,7 @@ function pageFetchImage(url) {
 function backgroundFetchImage(url) {
   return (async () => {
     // Background fetch with host permissions (no page CORS/taint restrictions).
-    const response = await sendMessage({ type: 'mt-fetch-image', url, referrer: location.href }, 22_000);
+    const response = await sendMessage({ type: 'mt-fetch-image', url, referrer: location.href }, 12_000);
     const dataUrl = response && response.dataUrl ? response.dataUrl : '';
     if (!dataUrl) throw new Error('фоновая загрузка: нет данных');
     return { dataUrl, via: 'background', bytes: response.bytes || Math.round(dataUrl.length * 0.75) };
@@ -749,7 +749,14 @@ async function resolveCleanSource(img) {
     } catch { /* ignore bad URL */ }
   }
   let lastError;
+  const resolveStarted = performance.now();
   for (const url of urls) {
+    // Never let one unresponsive CDN URL stall the first translated pages for
+    // minutes: cap the whole image-resolution attempt across all candidate URLs.
+    if (url.startsWith('https://') && performance.now() - resolveStarted > 13_000) {
+      traceDiag('Картинка: лимит времени на загрузку исчерпан, пропускаю оставшиеся адреса');
+      break;
+    }
     try {
       let dataUrl;
       if (/^data:image\//i.test(url)) {
@@ -1155,7 +1162,7 @@ function eraseMaskRects(block) {
 }
 
 function attachErasePatches(sourceEl, W, H, blocks) {
-  const PATCH_MAX = 170;
+  const PATCH_MAX = 120;
   const toHex = (r, g, b) => '#' + [r, g, b].map(v => Math.max(0, Math.min(255, Math.round(v))).toString(16).padStart(2, '0')).join('');
   const lumOf = (r, g, b) => (r * 299 + g * 587 + b * 114) / 1000;
   for (const block of blocks) {
@@ -1246,35 +1253,44 @@ function attachErasePatches(sourceEl, W, H, blocks) {
         ink = bgLum > 128 ? [22, 22, 22] : [255, 255, 255];
         inkLum = lumOf(ink[0], ink[1], ink[2]);
       }
-      // Diffuse colour from the ring into the masked pixels.
-      const filled = new Uint8Array(n);
-      const fr = new Float32Array(n), fg = new Float32Array(n), fb = new Float32Array(n);
-      for (let i = 0; i < n; i++) {
-        if (mask[i]) continue;
-        filled[i] = 1;
-        fr[i] = orig[i * 4]; fg[i] = orig[i * 4 + 1]; fb[i] = orig[i * 4 + 2];
-      }
-      let remaining = masked.length;
-      const maxIter = Math.max(48, Math.max(pw, ph) * 2);
-      for (let iter = 0; iter < maxIter && remaining > 0; iter++) {
-        let changed = false;
-        for (const i of masked) {
-          if (filled[i]) continue;
-          const x = i % pw, y = (i / pw) | 0;
-          let sr = 0, sg = 0, sb = 0, c = 0;
-          for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
-            if (!dx && !dy) continue;
-            const nx = x + dx, ny = y + dy;
-            if (nx < 0 || ny < 0 || nx >= pw || ny >= ph) continue;
-            const ni = ny * pw + nx;
-            if (!filled[ni]) continue;
-            sr += fr[ni]; sg += fg[ni]; sb += fb[ni]; c++;
-          }
-          if (!c) continue;
-          fr[i] = sr / c; fg[i] = sg / c; fb[i] = sb / c;
-          filled[i] = 1; remaining--; changed = true;
+      // Fast O(n) fill: blend the nearest unmasked pixels up/down/left/right
+      // (inverse-square distance). No iterative diffusion, so even a huge title
+      // patch costs a few milliseconds on the phone.
+      const accR = new Float32Array(n), accG = new Float32Array(n), accB = new Float32Array(n), accW = new Float32Array(n);
+      const addSource = (idx, src, dist) => {
+        const w = 1 / (dist * dist);
+        accR[idx] += orig[src * 4] * w;
+        accG[idx] += orig[src * 4 + 1] * w;
+        accB[idx] += orig[src * 4 + 2] * w;
+        accW[idx] += w;
+      };
+      for (let x = 0; x < pw; x++) {
+        let last = -1, dist = 0;
+        for (let y = 0; y < ph; y++) {
+          const i = y * pw + x;
+          if (!mask[i]) { last = i; dist = 0; }
+          else if (last >= 0) addSource(i, last, ++dist);
         }
-        if (!changed) break;
+        last = -1; dist = 0;
+        for (let y = ph - 1; y >= 0; y--) {
+          const i = y * pw + x;
+          if (!mask[i]) { last = i; dist = 0; }
+          else if (last >= 0) addSource(i, last, ++dist);
+        }
+      }
+      for (let y = 0; y < ph; y++) {
+        let last = -1, dist = 0;
+        for (let x = 0; x < pw; x++) {
+          const i = y * pw + x;
+          if (!mask[i]) { last = i; dist = 0; }
+          else if (last >= 0) addSource(i, last, ++dist);
+        }
+        last = -1; dist = 0;
+        for (let x = pw - 1; x >= 0; x--) {
+          const i = y * pw + x;
+          if (!mask[i]) { last = i; dist = 0; }
+          else if (last >= 0) addSource(i, last, ++dist);
+        }
       }
       const outCanvas = document.createElement('canvas');
       outCanvas.width = pw; outCanvas.height = ph;
@@ -1285,8 +1301,12 @@ function attachErasePatches(sourceEl, W, H, blocks) {
       for (let i = 0; i < n; i++) {
         const p = i * 4;
         if (mask[i]) {
-          if (filled[i]) { out[p] = Math.round(fr[i]); out[p + 1] = Math.round(fg[i]); out[p + 2] = Math.round(fb[i]); }
-          else { out[p] = Math.round(ink[0]); out[p + 1] = Math.round(ink[1]); out[p + 2] = Math.round(ink[2]); }
+          const w = accW[i];
+          if (w > 0) {
+            out[p] = Math.round(accR[i] / w); out[p + 1] = Math.round(accG[i] / w); out[p + 2] = Math.round(accB[i] / w);
+          } else {
+            out[p] = Math.round(ink[0]); out[p + 1] = Math.round(ink[1]); out[p + 2] = Math.round(ink[2]);
+          }
           out[p + 3] = 255;
         } else if (ring[i]) {
           out[p] = orig[p]; out[p + 1] = orig[p + 1]; out[p + 2] = orig[p + 2]; out[p + 3] = 255;
@@ -1352,7 +1372,9 @@ async function prepareMangaPage(img, index) {
     }
     blocks = blocks.filter(block => block.text.trim());
     blocks.sort((a, b) => a.bbox.y - b.bbox.y || a.bbox.x - b.bbox.x);
+    const patchStarted = performance.now();
     attachErasePatches(clean.element, W, H, blocks);
+    traceDiag('Стр. ' + (index + 1) + ': фон-патчи ' + Math.round(performance.now() - patchStarted) + ' мс, блоков ' + blocks.length);
     return {
       img, source, index, width: W, height: H,
       blocks,
@@ -2216,13 +2238,22 @@ async function translateManga(job, options = {}) {
   const jobStarted = performance.now();
   traceDiag('Старт перевода: загружено страниц ' + total + ' из ' + all.length + (auto ? ' (авто)' : ''));
   let done = 0, failed = 0, jobLogSent = false;
+  // If the first frames take longer than 25 s, upload the diagnostic journal
+  // automatically so the maintainer can see the actual stage/timings without
+  // the user having to find and copy a link.
+  job.watchdog = setTimeout(() => {
+    if (job.aborted || done > 0) return;
+    uploadLog('no-frames-25s').catch(() => {});
+  }, 25_000);
   const seriesKey = seriesKeyFor({ domain: DOMAIN, pathname: location.pathname, title: document.title, mode: 'manga' });
   const seriesTitle = comicSeriesTitle(document.title) || document.title || DOMAIN;
   const chapterTitle = String(document.title || '').trim().slice(0, 180);
-  // Larger batches mean fewer model round-trips and more chapter context per
-  // request; the background worker still caps each model call at 48 blocks /
-  // 2600 characters and retries omitted blocks in one extra request.
-  const BATCH = 10;
+  // Start with tiny batches so the first frames appear after a few seconds,
+  // then use larger batches: fewer model round-trips and more chapter context
+  // per request (the background worker still caps each model call at 48
+  // blocks / 2600 characters and retries omitted blocks in one extra request).
+  const BATCH_PLAN = [2, 4, 8];
+  const batchSizeAt = index => index < BATCH_PLAN.length ? BATCH_PLAN[index] : 10;
   const PREP_CONCURRENCY = 2;
   const PREP_LOOKAHEAD = 10;
   // Page preparation (image download, OCR, bubble detection) runs in a small
@@ -2280,9 +2311,15 @@ async function translateManga(job, options = {}) {
       (prepWaiters[index] || (prepWaiters[index] = [])).push(resolve);
     });
   }
+  const groups = [];
+  for (let c = 0, bi = 0; c < pending.length; bi++) {
+    const end = Math.min(pending.length, c + batchSizeAt(bi));
+    groups.push([c, end]);
+    c = end;
+  }
   schedulePrepUpTo(PREP_LOOKAHEAD);
-  for (let cursor = 0; cursor < pending.length && !job.aborted; cursor += BATCH) {
-    const groupEnd = Math.min(pending.length, cursor + BATCH);
+  for (const [cursor, groupEnd] of groups) {
+    if (job.aborted) break;
     schedulePrepUpTo(groupEnd);
     notify('Перевод главы · ' + done + ' из ' + total + ' · читаю страницы…', 0);
     const prepared = [];
@@ -2567,6 +2604,7 @@ async function startTranslation(options = {}) {
   } finally {
     busy = false;
     button.removeAttribute('aria-busy');
+    clearTimeout(job.watchdog);
     currentAbort = null;
     if (job.aborted) notify('Перевод остановлен. Готовые страницы остались на месте.', 4000);
   }

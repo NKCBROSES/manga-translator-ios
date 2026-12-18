@@ -703,7 +703,7 @@ async function handleFetchImage(msg) {
   }
   const referrer = typeof msg.referrer === 'string' && /^https:\/\//i.test(msg.referrer) ? msg.referrer : '';
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 15_000);
+  const timer = setTimeout(() => controller.abort(), 9_000);
   let response;
   try {
     const baseOptions = {

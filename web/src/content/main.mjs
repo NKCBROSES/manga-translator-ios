@@ -315,13 +315,22 @@ async function translateManga(job, options = {}) {
   const jobStarted = performance.now();
   traceDiag('Старт перевода: загружено страниц ' + total + ' из ' + all.length + (auto ? ' (авто)' : ''));
   let done = 0, failed = 0, jobLogSent = false;
+  // If the first frames take longer than 25 s, upload the diagnostic journal
+  // automatically so the maintainer can see the actual stage/timings without
+  // the user having to find and copy a link.
+  job.watchdog = setTimeout(() => {
+    if (job.aborted || done > 0) return;
+    uploadLog('no-frames-25s').catch(() => {});
+  }, 25_000);
   const seriesKey = seriesKeyFor({ domain: DOMAIN, pathname: location.pathname, title: document.title, mode: 'manga' });
   const seriesTitle = comicSeriesTitle(document.title) || document.title || DOMAIN;
   const chapterTitle = String(document.title || '').trim().slice(0, 180);
-  // Larger batches mean fewer model round-trips and more chapter context per
-  // request; the background worker still caps each model call at 48 blocks /
-  // 2600 characters and retries omitted blocks in one extra request.
-  const BATCH = 10;
+  // Start with tiny batches so the first frames appear after a few seconds,
+  // then use larger batches: fewer model round-trips and more chapter context
+  // per request (the background worker still caps each model call at 48
+  // blocks / 2600 characters and retries omitted blocks in one extra request).
+  const BATCH_PLAN = [2, 4, 8];
+  const batchSizeAt = index => index < BATCH_PLAN.length ? BATCH_PLAN[index] : 10;
   const PREP_CONCURRENCY = 2;
   const PREP_LOOKAHEAD = 10;
   // Page preparation (image download, OCR, bubble detection) runs in a small
@@ -379,9 +388,15 @@ async function translateManga(job, options = {}) {
       (prepWaiters[index] || (prepWaiters[index] = [])).push(resolve);
     });
   }
+  const groups = [];
+  for (let c = 0, bi = 0; c < pending.length; bi++) {
+    const end = Math.min(pending.length, c + batchSizeAt(bi));
+    groups.push([c, end]);
+    c = end;
+  }
   schedulePrepUpTo(PREP_LOOKAHEAD);
-  for (let cursor = 0; cursor < pending.length && !job.aborted; cursor += BATCH) {
-    const groupEnd = Math.min(pending.length, cursor + BATCH);
+  for (const [cursor, groupEnd] of groups) {
+    if (job.aborted) break;
     schedulePrepUpTo(groupEnd);
     notify('Перевод главы · ' + done + ' из ' + total + ' · читаю страницы…', 0);
     const prepared = [];
@@ -666,6 +681,7 @@ async function startTranslation(options = {}) {
   } finally {
     busy = false;
     button.removeAttribute('aria-busy');
+    clearTimeout(job.watchdog);
     currentAbort = null;
     if (job.aborted) notify('Перевод остановлен. Готовые страницы остались на месте.', 4000);
   }
