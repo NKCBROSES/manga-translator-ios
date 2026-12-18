@@ -1712,8 +1712,9 @@ async function loadSiteCache() {
 
 function buildSiteTranslatePrompt(batch) {
   return [
-    'Ты — профессиональный локализатор веб-сайтов. Переведи на русский язык тексты интерфейса страницы (меню, кнопки, заголовки, описания, названия глав, подписи, подсказки).',
-    'Переводи по смыслу, кратко и естественно, как в локализованном русском интерфейсе. Сохраняй имена собственные, названия произведений и бренды. Не добавляй пояснений, не пересказывай, не меняй смысл. Если строка — только число, символ, URL или уже русский текст, верни её без изменений. Каждую строку переводи отдельно, с учётом её роли в интерфейсе.',
+    'Ты — профессиональный локализатор веб-сайтов и читалок комиксов/манги. Переведи на русский язык тексты интерфейса страницы (меню, кнопки, заголовки, описания, названия глав, подписи, подсказки).',
+    'Если исходный текст на китайском, корейском или японском — переводи целые фразы по смыслу, а не посимвольно; используй естественные русские названия жанров и кнопок («Читать», «Подписаться», «Глава 12», «Маньхуа», «Манхва», «Манга»). Переводи по смыслу, кратко и естественно, как в локализованном русском интерфейсе.',
+    'Сохраняй имена собственные, названия произведений и бренды. Не добавляй пояснений, не пересказывай, не меняй смысл. Если строка — только число, символ, URL или уже русский текст, верни её без изменений. Каждую строку переводи отдельно, с учётом её роли в интерфейсе.',
     'Верни только валидный JSON без markdown: {"translations":[{"id":"...","ru":"..."}]}'
   ].join('\n') + '\n\nСТРОКИ (JSON):\n' + JSON.stringify({ items: batch });
 }
@@ -1754,6 +1755,23 @@ async function translateSiteBatch(batch, depth = 0) {
       if (!ru || found.has(item.id)) continue;
       found.set(item.id, ru);
     }
+  }
+  let remaining = batch.filter(item => !found.has(item.id));
+  if (remaining.length && depth < 2) {
+    // Retry only the omitted strings (split in half for larger gaps).
+    const mid = Math.ceil(remaining.length / 2);
+    const parts = remaining.length > 12 ? [remaining.slice(0, mid), remaining.slice(mid)] : [remaining];
+    for (const part of parts) {
+      if (!part.length) continue;
+      try {
+        const sub = await translateSiteBatch(part, depth + 1);
+        for (const item of sub.items) if (item && item.id && item.ru) found.set(item.id, item.ru);
+      } catch { /* try the other part */ }
+    }
+    remaining = batch.filter(item => !found.has(item.id));
+  }
+  if (remaining.length && found.size === 0) {
+    throw Object.assign(new Error('Сервис не перевёл строки сайта.'), { code: 'response-format' });
   }
   const items = batch.map(item => ({ id: item.id, ru: found.get(item.id) || item.text }));
   return { items, route: response.routeLabel || '' };
@@ -1797,7 +1815,7 @@ async function handleSiteTranslate(msg) {
     for (const item of translated.items) {
       results.set(item.id, item.ru);
       const sourceText = textById.get(item.id);
-      if (sourceText && item.ru && item.ru.length <= 1800) cache[sourceText] = item.ru;
+      if (sourceText && item.ru && item.ru !== sourceText && item.ru.length <= 1800) cache[sourceText] = item.ru;
     }
   }
   // Persist a bounded cache to speed up menus and repeated pages.

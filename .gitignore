@@ -13,10 +13,12 @@ Extension/Info.plist
 node_modules/
 package-lock.json
 
-# Local reference materials — not part of the public repository
+# Local reference materials - not part of the public repository
 legacy/
 handoff/
 *.user.js
+# Copy of the built content script used by the local browser harness
+web/test/harness/content.js
 
 # OS / editor
 .DS_Store

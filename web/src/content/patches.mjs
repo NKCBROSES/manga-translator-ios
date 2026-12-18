@@ -82,7 +82,9 @@ export function attachErasePatches(sourceEl, W, H, blocks) {
   const lumOf = (r, g, b) => (r * 299 + g * 587 + b * 114) / 1000;
   for (const block of blocks) {
     try {
-      const rects = maskRects(block);
+      const b = block.bubble;
+      const enclosedBubble = Boolean(b && b.ink && !b.letters && !b.flatTitle && Array.isArray(b.ink.runs) && b.ink.runs.length);
+      const rects = enclosedBubble ? b.ink.runs : maskRects(block);
       let ux1 = 1, uy1 = 1, ux2 = 0, uy2 = 0;
       for (const [x1, y1, x2, y2] of rects) {
         if (![x1, y1, x2, y2].every(Number.isFinite) || x2 <= x1 || y2 <= y1) continue;
@@ -126,41 +128,47 @@ export function attachErasePatches(sourceEl, W, H, blocks) {
         }
       };
 
-      // Candidate text boxes (runs + full OCR lines), then keep only pixels
-      // that really contrast with the background predicted from outside them.
-      // This works for enclosed bubbles too and catches anti-aliased text edges
-      // that a too-narrow ink run would otherwise leave as grey ghost letters.
-      const candidate = new Uint8Array(n);
-      fillRects(candidate, 3);
-      const pred = directionalBlend(orig, candidate, pw, ph, scratch);
-      const diffs = new Float32Array(n);
-      let maxDiff = 0;
-      for (let i = 0; i < n; i++) {
-        if (!candidate[i]) continue;
-        const w = pred.accW[i];
-        if (w <= 0) continue;
-        const r = orig[i * 4], g = orig[i * 4 + 1], b = orig[i * 4 + 2];
-        const d = Math.max(
-          Math.abs(r - pred.accR[i] / w),
-          Math.abs(g - pred.accG[i] / w),
-          Math.abs(b - pred.accB[i] / w)
-        );
-        diffs[i] = d;
-        if (d > maxDiff) maxDiff = d;
-      }
-      const strongThr = Math.max(32, Math.min(60, maxDiff * 0.33));
-      const weakThr = Math.max(12, Math.min(26, maxDiff * 0.09));
-      const strong = new Uint8Array(n);
-      let strongCount = 0;
-      for (let i = 0; i < n; i++) {
-        if (candidate[i] && diffs[i] >= strongThr) { strong[i] = 1; strongCount++; }
-      }
       let mask;
-      if (strongCount < 4) {
-        // Very low contrast / unusual lettering: erase the whole line boxes
-        // rather than leave the original phrase overlapping the translation.
-        mask = candidate;
+      if (enclosedBubble) {
+        // True enclosed balloon: its ink runs are already pixel-precise glyph
+        // silhouettes. Dilate by 2 patch pixels to remove anti-aliased edges
+        // without ever touching OCR line boxes (which may be wider than the
+        // balloon and would cut white smears into its outline).
+        mask = new Uint8Array(n);
+        fillRects(mask, 2);
       } else {
+        // Candidate text boxes (runs + full OCR lines), then keep only pixels
+        // that really contrast with the background predicted from outside them.
+        const candidate = new Uint8Array(n);
+        fillRects(candidate, 3);
+        const pred = directionalBlend(orig, candidate, pw, ph, scratch);
+        const diffs = new Float32Array(n);
+        let maxDiff = 0;
+        for (let i = 0; i < n; i++) {
+          if (!candidate[i]) continue;
+          const w = pred.accW[i];
+          if (w <= 0) continue;
+          const r = orig[i * 4], g = orig[i * 4 + 1], b = orig[i * 4 + 2];
+          const d = Math.max(
+            Math.abs(r - pred.accR[i] / w),
+            Math.abs(g - pred.accG[i] / w),
+            Math.abs(b - pred.accB[i] / w)
+          );
+          diffs[i] = d;
+          if (d > maxDiff) maxDiff = d;
+        }
+        const strongThr = Math.max(32, Math.min(60, maxDiff * 0.33));
+        const weakThr = Math.max(12, Math.min(26, maxDiff * 0.09));
+        const strong = new Uint8Array(n);
+        let strongCount = 0;
+        for (let i = 0; i < n; i++) {
+          if (candidate[i] && diffs[i] >= strongThr) { strong[i] = 1; strongCount++; }
+        }
+        if (strongCount < 4) {
+          // Very low contrast / unusual lettering: erase the whole line boxes
+          // rather than leave the original phrase overlapping the translation.
+          mask = candidate;
+        } else {
         const weak = new Uint8Array(n);
         for (let i = 0; i < n; i++) if (candidate[i] && diffs[i] >= weakThr) weak[i] = 1;
         mask = strong;
@@ -179,16 +187,17 @@ export function attachErasePatches(sourceEl, W, H, blocks) {
             }
           }
         }
-        // One extra pixel of safety around every glyph so the ring used as
-        // fill source contains only clean background, never grey text edges.
-        const before = mask.slice();
-        for (let y = 0; y < ph; y++) for (let x = 0; x < pw; x++) {
-          const i = y * pw + x;
-          if (!before[i]) continue;
-          for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
-            const nx = x + dx, ny = y + dy;
-            if (nx < 0 || ny < 0 || nx >= pw || ny >= ph) continue;
-            mask[ny * pw + nx] = 1;
+          // One extra pixel of safety around every glyph so the ring used as
+          // fill source contains only clean background, never grey text edges.
+          const before = mask.slice();
+          for (let y = 0; y < ph; y++) for (let x = 0; x < pw; x++) {
+            const i = y * pw + x;
+            if (!before[i]) continue;
+            for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+              const nx = x + dx, ny = y + dy;
+              if (nx < 0 || ny < 0 || nx >= pw || ny >= ph) continue;
+              mask[ny * pw + nx] = 1;
+            }
           }
         }
       }

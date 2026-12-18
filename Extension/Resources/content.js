@@ -527,7 +527,7 @@ const READER_SELECTORS = {
   'asurascans.com': '#readerarea img',
   'mangaread.org': '.reading-content img,img.wp-manga-chapter-img',
   'www.mangaread.org': '.reading-content img,img.wp-manga-chapter-img',
-  'm.ac.qq.com': '#comicContain img, .comic-pic-list-all img, img[data-pid]',
+  'm.ac.qq.com': '#comicContain img, .comic-pic-list-all img',
   'ac.qq.com': '#comicContain img, .comic-pic-list-all img, #comicContain li > img'
 };
 const BUILTIN_READER_SELECTOR = READER_SELECTORS[DOMAIN] || READER_SELECTORS[DOMAIN.split('.').slice(-2).join('.')] || '';
@@ -535,6 +535,13 @@ const BASE_MANGA_SELECTOR =
   '#_imageList img,#readerarea img,#reader img,.reading-content img,.chapter-images img,.reader-image img,#viewer img,.viewer_img img,.chapter-content img,.container-chapter-reader img,[data-testid*="page"] img,.page-break img,' +
   'img.wp-manga-chapter-img,img[data-image-paged],img[data-page],img.page-image,img.chapter-img,img.comic-page-img,[class*="reader"] img,[id*="reader"] img,[class*="chapter"] img,[id*="chapter"] img,[class*="viewer"] img,[id*="viewer"] img,' +
   '[class*="page-image"] img,[class*="comic-page"] img,[data-reader] img,[data-chapter] img,.comic-images img,.chapter-img img,.page-image img,.viewer-area img,.reader-area img';
+const STRICT_READER_CONTAINER =
+  '#_imageList,#readerarea,#reader,#viewer,.reading-content,.chapter-images,.reader-image,.viewer_img,.container-chapter-reader,[data-testid*="page"],.page-break,' +
+  'img.wp-manga-chapter-img,img[data-image-paged],.reader-area,.viewer-area,#comicContain,.comic-pic-list-all,[data-reader],[data-chapter],.reader-image,.comic-images,.chapter-img,.page-image';
+const NON_PAGE_SELECTOR =
+  'nav,header,footer,aside,[role=navigation],.comments,.recommendations,.related,.popular,.sidebar,.swiper,.slider,.carousel,.banner,.hero,.featured,' +
+  '.cover,.thumbnail,.thumbs,.avatar,.comic-list,.manga-list,.chapter-list,.list-chapter,.book-list,.recommend,.hot-list,.rank-list,.search-list,.item-thumb,' +
+  '.c-card,.card,.comic-item,.comic-cover,.manga-item,.book-item,.book-cover,.head-banner,.mod-cover-list,.in-banner,.index-banner';
 const BASE_NOVEL_SELECTOR = '#chapter-content,#chapterContent,#chaptercontent,#chapter-text,#chr-content,.chr-c,.chapter-content,.chapter_content,.chapter-inner,.chapter-text,.reading-content,.reading-area,.chapter-body,.reader-content,.text-left.w-full,.episode-content,.widget-episodeBody,#novel_honbun,.p-novel__text,.showtxt,.fr-view,main article,article';
 // Overridable from remote/config.json without reinstalling the app.
 let READER_SELECTOR = BUILTIN_READER_SELECTOR;
@@ -577,21 +584,41 @@ function pageTitleChapter() {
       !el.closest('nav,aside,footer,a,form') && /(?:\bchapter|\bepisode|\bch\.?|\bvol(?:ume)?)[-_.:#\s]*\d+/i.test(el.textContent || ''));
 }
 
+function isRealPageImage(img, pending = false) {
+  try {
+    if (img.closest(NON_PAGE_SELECTOR)) return false;
+    const rect = img.getBoundingClientRect();
+    if (rect.width < 160) return false;
+    if (img.closest(STRICT_READER_CONTAINER)) return true;
+    if (READER_SELECTOR) {
+      try { if (img.matches(READER_SELECTOR)) return true; } catch { /* ignore */ }
+    }
+    if (CUSTOM_MANGA_SELECTOR) {
+      try { if (img.matches(CUSTOM_MANGA_SELECTOR)) return true; } catch { /* ignore */ }
+    }
+    if (pending && !img.naturalWidth) return true;
+    const viewWidth = window.innerWidth || 390;
+    const viewHeight = window.innerHeight || 700;
+    const minWidth = Math.min(Math.max(viewWidth * 0.5, 240), 420);
+    const portrait = img.naturalHeight >= img.naturalWidth * 0.65 || rect.height >= viewHeight * 0.45;
+    return rect.width >= minWidth && portrait && img.naturalWidth >= 300;
+  } catch { return false; }
+}
+
 function hasVisiblePageImage() {
   return [...document.images].some(img => {
     try {
       if (!visible(img) || !isComicPage(img)) return false;
-      const rect = img.getBoundingClientRect();
-      if (rect.width < 160) return false;
-      return !img.closest('nav,header,footer,aside,[role=navigation],.comments,.recommendations,.related,.popular,.sidebar');
+      return isRealPageImage(img);
     } catch { return false; }
   });
 }
 
 function readerControlSignals() {
-  if (document.querySelector('#single-pager,select[class*="page"],select[id*="page"],select[class*="pager"],a[rel="next"],[class*="page-next"],[class*="next-page"],[id*="next-page"],.nav-next a,[class*="chapter-next"],[class*="next-chapter"],[data-page],[data-image-paged]')) return true;
-  const nodes = [...document.querySelectorAll('select option,.pager span,.pagination span,[class*="page"] span,[class*="page"] a,[class*="pager"] option')].slice(0, 120);
+  if (document.querySelector('#single-pager,select[class*="page"],select[id*="page"],select[class*="pager"],a[rel="next"],[class*="page-next"],[class*="next-page"],[id*="next-page"],.nav-next a,[class*="chapter-next"],[class*="next-chapter"]')) return true;
+  const nodes = [...document.querySelectorAll('select option,.pager span,.pagination span,[class*="page"] span,[class*="page"] a,[class*="pager"] option')].slice(0, 80);
   return nodes.some(el => {
+    if (el.closest('.swiper,.slider,.carousel,.banner,.hero,.featured')) return false;
     const text = String(el.textContent || '').replace(/\s+/g, ' ').trim();
     return /^\d{1,5}\s*\/\s*\d{1,5}$/.test(text) || /^(?:page|стр\.?|страница)\s*\d{1,5}(?:\s*(?:of|\/|из)\s*\d{1,5})?$/i.test(text);
   });
@@ -600,8 +627,8 @@ function readerControlSignals() {
 function readerContainerHit() {
   return Boolean(document.querySelector(
     '.wp-manga-chapter-img,[data-image-paged],.reading-content,.chapter-images,.container-chapter-reader,.reader-area,.viewer-area,' +
-    '#comicContain img,.comic-pic-list-all img,img[data-pid],' +
-    '[id*="reader"] img,[class*="reader"] img,[id*="viewer"] img,[class*="viewer"] img,[class*="chapter"] img,[id*="chapter"] img,[data-reader] img,[data-chapter] img'
+    '#reader img,#readerarea img,#viewer img,.viewer_img img,.chapter-content img,.chapter-img img,.page-image img,.comic-page img,.comic-images img,' +
+    '#comicContain img,.comic-pic-list-all img,[data-reader] img,[data-chapter] img,.reader-image img'
   ));
 }
 
@@ -609,7 +636,7 @@ function readerContainerHit() {
 function readerPageGuess() {
   if (isRussianPage()) return false;
   if (!hasVisiblePageImage()) return false;
-  return readerControlSignals() || readerContainerHit();
+  return readerContainerHit() || readerControlSignals();
 }
 
 function chapterDetected() {
@@ -677,8 +704,7 @@ function comicImages(includePending = false) {
   const pepper = DOMAIN === 'peppercarrot.com' && PEPPER_EPISODE.test(location.pathname);
   const selector = pepper ? '.webcomic-page img[title^="Page "]' : activeMangaSelector();
   const collect = (list, pending) => [...list].filter(img => img instanceof HTMLImageElement && visible(img) &&
-    (isComicPage(img) || (pending && hasDeferredImage(img))) && img.getBoundingClientRect().width >= 160 &&
-    !img.closest('nav,header,footer,aside,[role=navigation],.comments,.recommendations'));
+    (isComicPage(img) || (pending && hasDeferredImage(img))) && isRealPageImage(img, Boolean(pending && !img.naturalWidth)));
   let selectorNodes = [];
   try { selectorNodes = document.querySelectorAll(selector); } catch { selectorNodes = []; }
   const strong = collect(selectorNodes, includePending);
@@ -1559,7 +1585,9 @@ function attachErasePatches(sourceEl, W, H, blocks) {
   const lumOf = (r, g, b) => (r * 299 + g * 587 + b * 114) / 1000;
   for (const block of blocks) {
     try {
-      const rects = maskRects(block);
+      const b = block.bubble;
+      const enclosedBubble = Boolean(b && b.ink && !b.letters && !b.flatTitle && Array.isArray(b.ink.runs) && b.ink.runs.length);
+      const rects = enclosedBubble ? b.ink.runs : maskRects(block);
       let ux1 = 1, uy1 = 1, ux2 = 0, uy2 = 0;
       for (const [x1, y1, x2, y2] of rects) {
         if (![x1, y1, x2, y2].every(Number.isFinite) || x2 <= x1 || y2 <= y1) continue;
@@ -1603,41 +1631,47 @@ function attachErasePatches(sourceEl, W, H, blocks) {
         }
       };
 
-      // Candidate text boxes (runs + full OCR lines), then keep only pixels
-      // that really contrast with the background predicted from outside them.
-      // This works for enclosed bubbles too and catches anti-aliased text edges
-      // that a too-narrow ink run would otherwise leave as grey ghost letters.
-      const candidate = new Uint8Array(n);
-      fillRects(candidate, 3);
-      const pred = directionalBlend(orig, candidate, pw, ph, scratch);
-      const diffs = new Float32Array(n);
-      let maxDiff = 0;
-      for (let i = 0; i < n; i++) {
-        if (!candidate[i]) continue;
-        const w = pred.accW[i];
-        if (w <= 0) continue;
-        const r = orig[i * 4], g = orig[i * 4 + 1], b = orig[i * 4 + 2];
-        const d = Math.max(
-          Math.abs(r - pred.accR[i] / w),
-          Math.abs(g - pred.accG[i] / w),
-          Math.abs(b - pred.accB[i] / w)
-        );
-        diffs[i] = d;
-        if (d > maxDiff) maxDiff = d;
-      }
-      const strongThr = Math.max(32, Math.min(60, maxDiff * 0.33));
-      const weakThr = Math.max(12, Math.min(26, maxDiff * 0.09));
-      const strong = new Uint8Array(n);
-      let strongCount = 0;
-      for (let i = 0; i < n; i++) {
-        if (candidate[i] && diffs[i] >= strongThr) { strong[i] = 1; strongCount++; }
-      }
       let mask;
-      if (strongCount < 4) {
-        // Very low contrast / unusual lettering: erase the whole line boxes
-        // rather than leave the original phrase overlapping the translation.
-        mask = candidate;
+      if (enclosedBubble) {
+        // True enclosed balloon: its ink runs are already pixel-precise glyph
+        // silhouettes. Dilate by 2 patch pixels to remove anti-aliased edges
+        // without ever touching OCR line boxes (which may be wider than the
+        // balloon and would cut white smears into its outline).
+        mask = new Uint8Array(n);
+        fillRects(mask, 2);
       } else {
+        // Candidate text boxes (runs + full OCR lines), then keep only pixels
+        // that really contrast with the background predicted from outside them.
+        const candidate = new Uint8Array(n);
+        fillRects(candidate, 3);
+        const pred = directionalBlend(orig, candidate, pw, ph, scratch);
+        const diffs = new Float32Array(n);
+        let maxDiff = 0;
+        for (let i = 0; i < n; i++) {
+          if (!candidate[i]) continue;
+          const w = pred.accW[i];
+          if (w <= 0) continue;
+          const r = orig[i * 4], g = orig[i * 4 + 1], b = orig[i * 4 + 2];
+          const d = Math.max(
+            Math.abs(r - pred.accR[i] / w),
+            Math.abs(g - pred.accG[i] / w),
+            Math.abs(b - pred.accB[i] / w)
+          );
+          diffs[i] = d;
+          if (d > maxDiff) maxDiff = d;
+        }
+        const strongThr = Math.max(32, Math.min(60, maxDiff * 0.33));
+        const weakThr = Math.max(12, Math.min(26, maxDiff * 0.09));
+        const strong = new Uint8Array(n);
+        let strongCount = 0;
+        for (let i = 0; i < n; i++) {
+          if (candidate[i] && diffs[i] >= strongThr) { strong[i] = 1; strongCount++; }
+        }
+        if (strongCount < 4) {
+          // Very low contrast / unusual lettering: erase the whole line boxes
+          // rather than leave the original phrase overlapping the translation.
+          mask = candidate;
+        } else {
         const weak = new Uint8Array(n);
         for (let i = 0; i < n; i++) if (candidate[i] && diffs[i] >= weakThr) weak[i] = 1;
         mask = strong;
@@ -1656,16 +1690,17 @@ function attachErasePatches(sourceEl, W, H, blocks) {
             }
           }
         }
-        // One extra pixel of safety around every glyph so the ring used as
-        // fill source contains only clean background, never grey text edges.
-        const before = mask.slice();
-        for (let y = 0; y < ph; y++) for (let x = 0; x < pw; x++) {
-          const i = y * pw + x;
-          if (!before[i]) continue;
-          for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
-            const nx = x + dx, ny = y + dy;
-            if (nx < 0 || ny < 0 || nx >= pw || ny >= ph) continue;
-            mask[ny * pw + nx] = 1;
+          // One extra pixel of safety around every glyph so the ring used as
+          // fill source contains only clean background, never grey text edges.
+          const before = mask.slice();
+          for (let y = 0; y < ph; y++) for (let x = 0; x < pw; x++) {
+            const i = y * pw + x;
+            if (!before[i]) continue;
+            for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+              const nx = x + dx, ny = y + dy;
+              if (nx < 0 || ny < 0 || nx >= pw || ny >= ph) continue;
+              mask[ny * pw + nx] = 1;
+            }
           }
         }
       }
@@ -2324,7 +2359,10 @@ let tapTimer = 0;
 let detectTimer = 0;
 let profileRequestedKey = '';
 let siteRecords = [];
-let siteSeenNodes = new WeakMap();
+let siteSeenNodes = new WeakSet();
+let siteAppliedValues = new WeakMap();
+let siteSeenAttrs = new WeakMap();
+let siteAppliedAttrValues = new WeakMap();
 let siteRunning = false;
 let siteAutoStarting = false;
 let siteProbeCache = { at: 0, href: '', value: false };
@@ -2416,6 +2454,17 @@ async function sendLogFromMenu() {
 // It only replaces text-node values in place, preserving CSS/layout, and never
 // touches images or the manga overlay pipeline.
 
+function siteNodeSeen(node) {
+  if (!siteSeenNodes.has(node)) return false;
+  // A dynamic carousel/SPA may update an existing text node in place; if its
+  // value no longer equals what we wrote, translate the new text again.
+  if (siteAppliedValues.get(node) !== (node.nodeValue || '')) {
+    siteSeenNodes.delete(node);
+    return false;
+  }
+  return true;
+}
+
 function siteTextNeedsTranslation(raw) {
   const trimmed = String(raw || '').trim();
   if (!trimmed || trimmed.length > 2000) return false;
@@ -2447,35 +2496,159 @@ function siteElementVisible(el, cache) {
   return visibleOk;
 }
 
+const SITE_GROUP_SELECTOR = 'a,button,p,h1,h2,h3,h4,h5,h6,li,td,th,dt,dd,figcaption,label,summary,blockquote,legend,option';
+
+function makeSiteGroup(nodes) {
+  const usable = nodes.filter(node => node && node.nodeValue && node.nodeValue.length);
+  if (!usable.length) return null;
+  const joined = usable.map(node => node.nodeValue).join('');
+  const key = joined.replace(/\s+/g, ' ').trim();
+  if (!siteTextNeedsTranslation(key)) return null;
+  const leadMatch = joined.match(/^\s*/);
+  const trailMatch = joined.match(/\s*$/);
+  const firstNode = usable.find(node => node.nodeValue.trim()) || usable[0];
+  return {
+    nodes: usable, firstNode, key,
+    lead: leadMatch ? leadMatch[0] : '',
+    trail: trailMatch ? trailMatch[0] : ''
+  };
+}
+
 function collectSiteSegments(limit = Infinity) {
   if (!document.body) return [];
   const records = [];
+  const owned = new WeakSet();
   const visibility = new Map();
-  const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, null);
-  let node;
-  while ((node = walker.nextNode())) {
+
+  // Collect whole phrases inside links/buttons/headings/paragraphs/list items
+  // instead of translating tiny fragmented spans separately (critical for
+  // Chinese/Korean/Japanese sentences split by inline markup).
+  const collectOwned = (root, out) => {
+    const walk = parent => {
+      for (const child of parent.childNodes || []) {
+        if (child.nodeType === 3) {
+          if (siteNodeSeen(child)) continue;
+          owned.add(child);
+          out.push(child);
+        } else if (child.nodeType === 1) {
+          if (siteElementSkipped(child)) continue;
+          if (child !== root && child.matches(SITE_GROUP_SELECTOR)) continue;
+          // Stop at child blocks with their own layout (e.g. a cover card:
+          // <strong>title</strong><span>status</span>) so each keeps its style.
+          if (child !== root) {
+            try {
+              const display = getComputedStyle(child).display;
+              if (display && !display.startsWith('inline') && display !== 'contents') continue;
+            } catch { /* ignore */ }
+          }
+          let visibleOk = true;
+          try { visibleOk = siteElementVisible(child, visibility); } catch { visibleOk = false; }
+          if (!visibleOk) continue;
+          walk(child);
+        }
+      }
+    };
+    walk(root);
+  };
+
+  const makeVisibleGroup = (nodes) => {
+    const filtered = [];
+    for (const node of nodes) {
+      if (siteNodeSeen(node)) continue;
+      const parent = node.parentElement;
+      if (!parent || siteElementSkipped(parent)) continue;
+      let visibleOk = true;
+      try { visibleOk = siteElementVisible(parent, visibility); } catch { visibleOk = false; }
+      if (visibleOk) filtered.push(node);
+    }
+    return makeSiteGroup(filtered);
+  };
+
+  const boundaries = [...document.body.querySelectorAll(SITE_GROUP_SELECTOR)];
+  for (const root of boundaries) {
     if (records.length >= limit) break;
-    if (siteSeenNodes.has(node)) continue;
-    const raw = node.nodeValue || '';
-    if (!siteTextNeedsTranslation(raw)) continue;
-    const parent = node.parentElement;
-    if (!parent || siteElementSkipped(parent) || !siteElementVisible(parent, visibility)) continue;
-    const trimmed = raw.trim();
-    const leadMatch = raw.match(/^\s*/);
-    const trailMatch = raw.match(/\s*$/);
-    records.push({
-      node, original: raw,
-      key: trimmed.replace(/\s+/g, ' '),
-      lead: leadMatch ? leadMatch[0] : '',
-      trail: trailMatch ? trailMatch[0] : ''
-    });
+    if (siteElementSkipped(root)) continue;
+    try { if (!siteElementVisible(root, visibility)) continue; } catch { continue; }
+    const nodes = [];
+    collectOwned(root, nodes);
+    if (!nodes.length) continue;
+    const group = makeVisibleGroup(nodes);
+    if (group) records.push(group);
+  }
+
+  if (records.length < limit) {
+    // Remaining text outside known phrase containers: group by nearest block
+    // container so text split across inline spans stays one phrase.
+    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, null);
+    const buckets = new Map();
+    const order = [];
+    const displayCache = new Map();
+    const blockAncestorFor = node => {
+      let el = node.parentElement;
+      while (el && el !== document.body && el !== document.documentElement) {
+        let display = displayCache.get(el);
+        if (display === undefined) {
+          try { display = getComputedStyle(el).display || 'block'; } catch { display = 'block'; }
+          displayCache.set(el, display);
+        }
+        if (display && !display.startsWith('inline') && display !== 'contents') return el;
+        el = el.parentElement;
+      }
+      return document.body || document.documentElement;
+    };
+    let node;
+    while ((node = walker.nextNode())) {
+      if (siteNodeSeen(node) || owned.has(node)) continue;
+      const raw = node.nodeValue || '';
+      if (!raw.trim()) continue;
+      const parent = node.parentElement;
+      if (!parent || siteElementSkipped(parent)) continue;
+      let visibleOk = true;
+      try { visibleOk = siteElementVisible(parent, visibility); } catch { visibleOk = false; }
+      if (!visibleOk) continue;
+      const bucket = blockAncestorFor(node);
+      if (!buckets.has(bucket)) { buckets.set(bucket, []); order.push(bucket); }
+      buckets.get(bucket).push(node);
+    }
+    for (const bucket of order) {
+      if (records.length >= limit) break;
+      const group = makeSiteGroup(buckets.get(bucket) || []);
+      if (group) records.push(group);
+    }
+  }
+
+  if (records.length < limit) {
+    // Visible UI attributes: input placeholders, tooltips, aria labels.
+    const attrEls = [...document.body.querySelectorAll('[placeholder],[title],[aria-label],input[type="button"],input[type="submit"]')];
+    for (const el of attrEls) {
+      if (records.length >= limit) break;
+      const attrParent = el.parentElement;
+      if (!attrParent || siteElementSkipped(attrParent)) continue;
+      try { if (!siteElementVisible(el, visibility)) continue; } catch { continue; }
+      const attrs = ['placeholder', 'title', 'aria-label'];
+      if (el.tagName === 'INPUT' && /^(?:button|submit)$/i.test(el.type || '')) attrs.push('value');
+      for (const attr of attrs) {
+        const raw = el.getAttribute(attr);
+        if (!raw || !raw.trim()) continue;
+        const key = raw.replace(/\s+/g, ' ').trim();
+        if (!siteTextNeedsTranslation(key)) continue;
+        let seenMap = siteSeenAttrs.get(el);
+        const appliedMap = siteAppliedAttrValues.get(el);
+        if (seenMap && seenMap.has(attr)) {
+          const applied = appliedMap && appliedMap.get(attr);
+          if (applied === raw) continue; // unchanged translated value
+          seenMap.delete(attr);
+        }
+        records.push({ kind: 'attr', el, attr, key, original: raw, lead: '', trail: '' });
+      }
+    }
   }
   return records;
 }
 
-function siteTranslatable() {
+function siteTranslatable(bypassCache = false) {
   const now = performance.now();
-  if (siteProbeCache.href === location.href && now - siteProbeCache.at < 900) return siteProbeCache.value;
+  if (!bypassCache && siteProbeCache.href === location.href && now - siteProbeCache.at < 900) return siteProbeCache.value;
   const found = collectSiteSegments(1).length > 0;
   siteProbeCache = { at: now, href: location.href, value: found };
   return found;
@@ -2485,19 +2658,41 @@ function siteAutoForOrigin() {
   try { return sessionStorage.getItem(SITE_AUTO_KEY) === location.origin; } catch { return false; }
 }
 
+/** Translates newly inserted / in-place-updated site text while site auto is on. */
+function scheduleAutoSiteCheck() {
+  if (siteAutoStarting || busy || siteRunning || !siteAutoForOrigin()) return;
+  if (pageMode === 'manga' || pageMode === 'novel') return;
+  if (menu && !menu.hidden) return;
+  if (detectPageMode()) return;
+  if (!siteTranslatable(true)) return;
+  siteAutoStarting = true;
+  startTranslation({ site: true, auto: true })
+    .catch(error => traceDiag('Авто-перевод сайта: ' + ((error && error.message) || error)))
+    .finally(() => {
+      siteAutoStarting = false;
+      setTimeout(scheduleAutoSiteCheck, 60);
+    });
+}
+
 function clearSiteAuto() {
   try { sessionStorage.removeItem(SITE_AUTO_KEY); } catch { /* ignore */ }
 }
 
 function restoreSiteText() {
   for (const record of siteRecords) {
-    try {
-      if (record.node && record.node.parentNode) record.node.nodeValue = record.original;
-      else if (record.node) record.node.nodeValue = record.original;
-    } catch { /* node gone */ }
+    if (record.kind === 'attr') {
+      try { record.el.setAttribute(record.attr, record.original); } catch { /* element gone */ }
+      continue;
+    }
+    for (let i = 0; i < record.nodes.length; i++) {
+      try { record.nodes[i].nodeValue = record.originals[i]; } catch { /* node gone */ }
+    }
   }
   siteRecords = [];
-  siteSeenNodes = new WeakMap();
+  siteSeenNodes = new WeakSet();
+  siteAppliedValues = new WeakMap();
+  siteSeenAttrs = new WeakMap();
+  siteAppliedAttrValues = new WeakMap();
   siteProbeCache = { at: 0, href: '', value: false };
 }
 
@@ -2542,10 +2737,29 @@ async function startSiteTranslation(job, options = {}) {
         if (!ru || !String(ru).trim()) ru = key;
         ru = String(ru).trim();
         for (const record of groups.get(key) || []) {
-          if (!record.node) continue;
-          record.node.nodeValue = record.lead + ru + record.trail;
-          siteSeenNodes.set(record.node, true);
-          siteRecords.push(record);
+          if (record.kind === 'attr') {
+            const value = record.lead + ru + record.trail;
+            try { record.el.setAttribute(record.attr, value); } catch { continue; }
+            let seenMap = siteSeenAttrs.get(record.el);
+            if (!seenMap) { seenMap = new Set(); siteSeenAttrs.set(record.el, seenMap); }
+            seenMap.add(record.attr);
+            let appliedMap = siteAppliedAttrValues.get(record.el);
+            if (!appliedMap) { appliedMap = new Map(); siteAppliedAttrValues.set(record.el, appliedMap); }
+            appliedMap.set(record.attr, value);
+            siteRecords.push({ kind: 'attr', el: record.el, attr: record.attr, original: record.original });
+            done++;
+            continue;
+          }
+          const originals = record.nodes.map(node => node.nodeValue);
+          const first = record.firstNode || record.nodes[0];
+          if (!first) continue;
+          for (const node of record.nodes) node.nodeValue = '';
+          first.nodeValue = record.lead + ru + record.trail;
+          for (const node of record.nodes) {
+            siteSeenNodes.add(node);
+            siteAppliedValues.set(node, node.nodeValue || '');
+          }
+          siteRecords.push({ nodes: record.nodes, originals });
           done++;
         }
       }
@@ -2952,8 +3166,21 @@ async function translateManga(job, options = {}) {
         }
       }
       for (const item of result.unplaced || []) addUnplaced(item, page.displayNumber);
-      traceDiag('Стр. ' + page.displayNumber + ': размещено ' + result.placed + ' из ' + items.length + ' · в меню ' + (result.unplaced || []).length);
-      processed.set(page.img, { src: page.source, at: Date.now(), placed: result.placed, unplaced: (result.unplaced || []).length });
+      const layoutFailed = items.length > 0 && result.placed === 0;
+      traceDiag('Стр. ' + page.displayNumber + ': размещено ' + result.placed + ' из ' + items.length + ' · в меню ' + (result.unplaced || []).length + (layoutFailed ? ' · ОШИБКА ВЁРСТКИ' : ''));
+      if (layoutFailed) {
+        failed++;
+        processed.set(page.img, {
+          src: page.source, at: Date.now(), placed: 0, unplaced: (result.unplaced || []).length,
+          total: items.length, error: 'layout'
+        });
+        notify('Страница ' + page.displayNumber + ': не удалось разместить перевод. Нажмите кнопку ещё раз, чтобы повторить.', 4200);
+        continue;
+      }
+      processed.set(page.img, {
+        src: page.source, at: Date.now(), placed: result.placed,
+        unplaced: (result.unplaced || []).length, total: items.length
+      });
       done++;
     }
     if (!firstLogSent && done > 0) {
@@ -3177,7 +3404,10 @@ function showOriginal() {
 }
 
 async function startTranslation(options = {}) {
-  if (busy) return;
+  if (busy) {
+    notify('Перевод уже идёт. Подождите или остановите его через долгое нажатие на кнопку.', 3000);
+    return;
+  }
   try {
     const response = await sendMessage({ type: 'mt-settings-get' }, 10_000);
     if (response && response.settings) settings = response.settings;
@@ -3209,6 +3439,7 @@ async function startTranslation(options = {}) {
     clearTimeout(job.watchdog);
     currentAbort = null;
     if (job.aborted) notify('Перевод остановлен. Готовые страницы остались на месте.', 4000);
+    if (useSite) setTimeout(scheduleAutoSiteCheck, 80);
   }
 }
 
@@ -3240,16 +3471,10 @@ function refreshMode() {
     // Paginated readers change <img src> / URL without scrolling: react to
     // DOM mutations immediately instead of waiting for the timer tick.
     if (autoFollow) followTick();
-    // Website translation (non-Russian sites): newly injected SPA text is
-    // translated automatically once the user enabled site translation.
-    if (siteAuto && !pageMode && !busy && !siteRunning && !siteAutoStarting && menu && menu.hidden && siteTranslatable()) {
-      siteAutoStarting = true;
-      setTimeout(() => {
-        siteAutoStarting = false;
-        if (!busy && !siteRunning && siteAutoForOrigin() && !detectPageMode() && siteTranslatable()) {
-          startTranslation({ site: true, auto: true }).catch(error => traceDiag('Авто-перевод сайта: ' + ((error && error.message) || error)));
-        }
-      }, 300);
+    // Website translation (non-Russian sites): newly injected or in-place
+    // updated SPA/carousel text is translated automatically once enabled.
+    if (siteAuto && !pageMode && !busy && !siteRunning && !siteAutoStarting && menu && menu.hidden) {
+      scheduleAutoSiteCheck();
     }
   } else {
     button.hidden = true;
@@ -3413,7 +3638,7 @@ async function initContent() {
   }, 500);
   const target = document.body || document.documentElement;
   new MutationObserver(scheduleDetect).observe(target, {
-    childList: true, subtree: true, attributes: true,
+    childList: true, subtree: true, attributes: true, characterData: true,
     attributeFilter: ['src', 'srcset', 'data-src', 'data-srcset', 'data-original', 'data-original-src', 'data-lazy', 'data-lazy-src', 'data-lazy-srcset', 'data-url', 'data-image', 'data-full', 'data-page']
   });
 }

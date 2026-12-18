@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>第6话 - 测试漫画 - 腾讯动漫</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; background: #eef0f5; color: #1c2434; font: 15px/1.45 "Microsoft YaHei", "Malgun Gothic", system-ui, sans-serif; }
+    .phone { max-width: 500px; margin: 0 auto; background: #fff; min-height: 100vh; box-shadow: 0 0 24px #0002; }
+    .topbar { display: flex; align-items: center; justify-content: space-between; padding: 12px 14px; background: #ff6a2b; color: #fff; }
+    .topbar strong { font-size: 16px; }
+    .topbar a { color: #fff; text-decoration: none; font-size: 13px; }
+    h1 { font-size: 16px; margin: 10px 14px 8px; }
+    .reading-content { margin: 0; padding: 0; line-height: 0; background: #111; }
+    .reading-content img { display: block; width: 100%; height: auto; }
+    .pager { display: flex; align-items: center; justify-content: space-between; padding: 12px 16px; background: #fff; }
+    .pager span { font-weight: 700; color: #34405a; }
+    .pager button { border: 0; border-radius: 10px; padding: 9px 18px; background: #ff6a2b; color: #fff; font: inherit; font-weight: 700; }
+  </style>
+  <script src="mock-browser.js"></script>
+  <script src="content.js" defer></script>
+</head>
+<body>
+  <div class="phone">
+    <div class="topbar"><strong>腾讯动漫</strong><a href="#">返回书页</a></div>
+    <h1>第6话</h1>
+    <div class="reading-content">
+      <img id="page-img" class="wp-manga-chapter-img" alt="Page 1" src="">
+    </div>
+    <div class="pager">
+      <span id="page-label">1/2</span>
+      <button class="page-next" type="button">下一页</button>
+    </div>
+  </div>
+  <script>
+    (function () {
+      const W = 800, H = 1400;
+      function makePage(pageNo) {
+        const canvas = document.createElement('canvas');
+        canvas.width = W; canvas.height = H;
+        const ctx = canvas.getContext('2d');
+        // Comic art background: gradient panels, energy swirls and silhouettes.
+        const grad = ctx.createLinearGradient(0, 0, W, H);
+        if (pageNo === 1) {
+          grad.addColorStop(0, '#17233d'); grad.addColorStop(0.45, '#2c3e65'); grad.addColorStop(1, '#0d1220');
+        } else {
+          grad.addColorStop(0, '#3b1d2b'); grad.addColorStop(0.5, '#6b2d3a'); grad.addColorStop(1, '#160c15');
+        }
+        ctx.fillStyle = grad; ctx.fillRect(0, 0, W, H);
+        // Some speed lines and glowing circles as "artwork".
+        ctx.save();
+        ctx.globalAlpha = 0.18; ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 4;
+        for (let i = 0; i < 14; i++) {
+          ctx.beginPath(); ctx.moveTo(40 + i * 55, 40); ctx.lineTo(120 + i * 45, H - 80); ctx.stroke();
+        }
+        ctx.restore();
+        for (const [x, y, r, color] of [[660, 220, 120, '#ff9d3a'], [140, 760, 95, '#ffb347'], [610, 1080, 130, '#ff6a5e'], [160, 1240, 80, '#ffd166']]) {
+          const g = ctx.createRadialGradient(x, y, 5, x, y, r);
+          g.addColorStop(0, color); g.addColorStop(1, 'rgba(0,0,0,0)');
+          ctx.fillStyle = g; ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.fill();
+        }
+        // Character silhouette shapes between bubbles.
+        ctx.fillStyle = pageNo === 1 ? '#0b101b' : '#1a0a12';
+        ctx.beginPath(); ctx.moveTo(220, 430); ctx.lineTo(330, 360); ctx.lineTo(480, 430); ctx.lineTo(560, 650); ctx.lineTo(420, 760); ctx.lineTo(240, 700); ctx.closePath(); ctx.fill();
+        ctx.beginPath(); ctx.arc(370, 360, 62, 0, Math.PI * 2); ctx.fill();
+        ctx.strokeStyle = pageNo === 1 ? '#6aa7ff' : '#ff9d6a'; ctx.lineWidth = 9; ctx.beginPath(); ctx.arc(370, 500, 150, 0.2, 2.4); ctx.stroke();
+        // Speech bubbles (white fill, dark outline) and CJK text.
+        const bubbles = pageNo === 1
+          ? [
+              { cx: 300, cy: 240, rx: 225, ry: 112, text: '이 기술은 네 몸을 깨운다' },
+              { cx: 500, cy: 640, rx: 215, ry: 104, text: '你必须成为炼金炉' },
+              { cx: 300, cy: 1020, rx: 220, ry: 100, text: '修行を続けろ' }
+            ]
+          : [
+              { cx: 300, cy: 240, rx: 225, ry: 112, text: '새로운 힘이 깨어난다' },
+              { cx: 500, cy: 640, rx: 215, ry: 104, text: '真气在经脉中流动' },
+              { cx: 300, cy: 1020, rx: 220, ry: 100, text: '次の段階へ進め' }
+            ];
+        for (const b of bubbles) {
+          ctx.beginPath(); ctx.ellipse(b.cx, b.cy, b.rx, b.ry, 0, 0, Math.PI * 2);
+          ctx.fillStyle = '#ffffff'; ctx.fill();
+          ctx.lineWidth = 7; ctx.strokeStyle = '#111111'; ctx.stroke();
+          ctx.fillStyle = '#111111';
+          ctx.font = 'bold 32px "Microsoft YaHei", "Malgun Gothic", "Yu Gothic", sans-serif';
+          ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+          ctx.fillText(b.text, b.cx, b.cy + 2);
+        }
+        return canvas.toDataURL('image/jpeg', 0.92);
+      }
+      const pages = [makePage(1), makePage(2)];
+      window.__mtHarness.pages = pages;
+      const img = document.getElementById('page-img');
+      img.src = pages[0];
+      const label = document.getElementById('page-label');
+      document.querySelector('.page-next').addEventListener('click', () => {
+        img.src = pages[1];
+        img.alt = 'Page 2';
+        label.textContent = '2/2';
+      });
+    })();
+  </script>
+</body>
+</html>

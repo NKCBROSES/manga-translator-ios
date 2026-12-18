@@ -60,7 +60,7 @@ const READER_SELECTORS = {
   'asurascans.com': '#readerarea img',
   'mangaread.org': '.reading-content img,img.wp-manga-chapter-img',
   'www.mangaread.org': '.reading-content img,img.wp-manga-chapter-img',
-  'm.ac.qq.com': '#comicContain img, .comic-pic-list-all img, img[data-pid]',
+  'm.ac.qq.com': '#comicContain img, .comic-pic-list-all img',
   'ac.qq.com': '#comicContain img, .comic-pic-list-all img, #comicContain li > img'
 };
 const BUILTIN_READER_SELECTOR = READER_SELECTORS[DOMAIN] || READER_SELECTORS[DOMAIN.split('.').slice(-2).join('.')] || '';
@@ -68,6 +68,13 @@ const BASE_MANGA_SELECTOR =
   '#_imageList img,#readerarea img,#reader img,.reading-content img,.chapter-images img,.reader-image img,#viewer img,.viewer_img img,.chapter-content img,.container-chapter-reader img,[data-testid*="page"] img,.page-break img,' +
   'img.wp-manga-chapter-img,img[data-image-paged],img[data-page],img.page-image,img.chapter-img,img.comic-page-img,[class*="reader"] img,[id*="reader"] img,[class*="chapter"] img,[id*="chapter"] img,[class*="viewer"] img,[id*="viewer"] img,' +
   '[class*="page-image"] img,[class*="comic-page"] img,[data-reader] img,[data-chapter] img,.comic-images img,.chapter-img img,.page-image img,.viewer-area img,.reader-area img';
+const STRICT_READER_CONTAINER =
+  '#_imageList,#readerarea,#reader,#viewer,.reading-content,.chapter-images,.reader-image,.viewer_img,.container-chapter-reader,[data-testid*="page"],.page-break,' +
+  'img.wp-manga-chapter-img,img[data-image-paged],.reader-area,.viewer-area,#comicContain,.comic-pic-list-all,[data-reader],[data-chapter],.reader-image,.comic-images,.chapter-img,.page-image';
+const NON_PAGE_SELECTOR =
+  'nav,header,footer,aside,[role=navigation],.comments,.recommendations,.related,.popular,.sidebar,.swiper,.slider,.carousel,.banner,.hero,.featured,' +
+  '.cover,.thumbnail,.thumbs,.avatar,.comic-list,.manga-list,.chapter-list,.list-chapter,.book-list,.recommend,.hot-list,.rank-list,.search-list,.item-thumb,' +
+  '.c-card,.card,.comic-item,.comic-cover,.manga-item,.book-item,.book-cover,.head-banner,.mod-cover-list,.in-banner,.index-banner';
 const BASE_NOVEL_SELECTOR = '#chapter-content,#chapterContent,#chaptercontent,#chapter-text,#chr-content,.chr-c,.chapter-content,.chapter_content,.chapter-inner,.chapter-text,.reading-content,.reading-area,.chapter-body,.reader-content,.text-left.w-full,.episode-content,.widget-episodeBody,#novel_honbun,.p-novel__text,.showtxt,.fr-view,main article,article';
 // Overridable from remote/config.json without reinstalling the app.
 let READER_SELECTOR = BUILTIN_READER_SELECTOR;
@@ -110,21 +117,41 @@ function pageTitleChapter() {
       !el.closest('nav,aside,footer,a,form') && /(?:\bchapter|\bepisode|\bch\.?|\bvol(?:ume)?)[-_.:#\s]*\d+/i.test(el.textContent || ''));
 }
 
+function isRealPageImage(img, pending = false) {
+  try {
+    if (img.closest(NON_PAGE_SELECTOR)) return false;
+    const rect = img.getBoundingClientRect();
+    if (rect.width < 160) return false;
+    if (img.closest(STRICT_READER_CONTAINER)) return true;
+    if (READER_SELECTOR) {
+      try { if (img.matches(READER_SELECTOR)) return true; } catch { /* ignore */ }
+    }
+    if (CUSTOM_MANGA_SELECTOR) {
+      try { if (img.matches(CUSTOM_MANGA_SELECTOR)) return true; } catch { /* ignore */ }
+    }
+    if (pending && !img.naturalWidth) return true;
+    const viewWidth = window.innerWidth || 390;
+    const viewHeight = window.innerHeight || 700;
+    const minWidth = Math.min(Math.max(viewWidth * 0.5, 240), 420);
+    const portrait = img.naturalHeight >= img.naturalWidth * 0.65 || rect.height >= viewHeight * 0.45;
+    return rect.width >= minWidth && portrait && img.naturalWidth >= 300;
+  } catch { return false; }
+}
+
 function hasVisiblePageImage() {
   return [...document.images].some(img => {
     try {
       if (!visible(img) || !isComicPage(img)) return false;
-      const rect = img.getBoundingClientRect();
-      if (rect.width < 160) return false;
-      return !img.closest('nav,header,footer,aside,[role=navigation],.comments,.recommendations,.related,.popular,.sidebar');
+      return isRealPageImage(img);
     } catch { return false; }
   });
 }
 
 function readerControlSignals() {
-  if (document.querySelector('#single-pager,select[class*="page"],select[id*="page"],select[class*="pager"],a[rel="next"],[class*="page-next"],[class*="next-page"],[id*="next-page"],.nav-next a,[class*="chapter-next"],[class*="next-chapter"],[data-page],[data-image-paged]')) return true;
-  const nodes = [...document.querySelectorAll('select option,.pager span,.pagination span,[class*="page"] span,[class*="page"] a,[class*="pager"] option')].slice(0, 120);
+  if (document.querySelector('#single-pager,select[class*="page"],select[id*="page"],select[class*="pager"],a[rel="next"],[class*="page-next"],[class*="next-page"],[id*="next-page"],.nav-next a,[class*="chapter-next"],[class*="next-chapter"]')) return true;
+  const nodes = [...document.querySelectorAll('select option,.pager span,.pagination span,[class*="page"] span,[class*="page"] a,[class*="pager"] option')].slice(0, 80);
   return nodes.some(el => {
+    if (el.closest('.swiper,.slider,.carousel,.banner,.hero,.featured')) return false;
     const text = String(el.textContent || '').replace(/\s+/g, ' ').trim();
     return /^\d{1,5}\s*\/\s*\d{1,5}$/.test(text) || /^(?:page|стр\.?|страница)\s*\d{1,5}(?:\s*(?:of|\/|из)\s*\d{1,5})?$/i.test(text);
   });
@@ -133,8 +160,8 @@ function readerControlSignals() {
 function readerContainerHit() {
   return Boolean(document.querySelector(
     '.wp-manga-chapter-img,[data-image-paged],.reading-content,.chapter-images,.container-chapter-reader,.reader-area,.viewer-area,' +
-    '#comicContain img,.comic-pic-list-all img,img[data-pid],' +
-    '[id*="reader"] img,[class*="reader"] img,[id*="viewer"] img,[class*="viewer"] img,[class*="chapter"] img,[id*="chapter"] img,[data-reader] img,[data-chapter] img'
+    '#reader img,#readerarea img,#viewer img,.viewer_img img,.chapter-content img,.chapter-img img,.page-image img,.comic-page img,.comic-images img,' +
+    '#comicContain img,.comic-pic-list-all img,[data-reader] img,[data-chapter] img,.reader-image img'
   ));
 }
 
@@ -142,7 +169,7 @@ function readerContainerHit() {
 function readerPageGuess() {
   if (isRussianPage()) return false;
   if (!hasVisiblePageImage()) return false;
-  return readerControlSignals() || readerContainerHit();
+  return readerContainerHit() || readerControlSignals();
 }
 
 function chapterDetected() {
@@ -210,8 +237,7 @@ function comicImages(includePending = false) {
   const pepper = DOMAIN === 'peppercarrot.com' && PEPPER_EPISODE.test(location.pathname);
   const selector = pepper ? '.webcomic-page img[title^="Page "]' : activeMangaSelector();
   const collect = (list, pending) => [...list].filter(img => img instanceof HTMLImageElement && visible(img) &&
-    (isComicPage(img) || (pending && hasDeferredImage(img))) && img.getBoundingClientRect().width >= 160 &&
-    !img.closest('nav,header,footer,aside,[role=navigation],.comments,.recommendations'));
+    (isComicPage(img) || (pending && hasDeferredImage(img))) && isRealPageImage(img, Boolean(pending && !img.naturalWidth)));
   let selectorNodes = [];
   try { selectorNodes = document.querySelectorAll(selector); } catch { selectorNodes = []; }
   const strong = collect(selectorNodes, includePending);

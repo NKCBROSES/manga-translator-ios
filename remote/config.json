@@ -18,7 +18,7 @@
   },
   "sites": {
     "readerSelectors": {
-      "m.ac.qq.com": "#comicContain img, .comic-pic-list-all img, img[data-pid]",
+      "m.ac.qq.com": "#comicContain img, .comic-pic-list-all img",
       "ac.qq.com": "#comicContain img, .comic-pic-list-all img, #comicContain li > img"
     },
     "extraMangaDomains": ["m.ac.qq.com", "ac.qq.com"],

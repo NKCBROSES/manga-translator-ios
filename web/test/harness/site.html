@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>腾讯动漫 - 在线漫画</title>
+  <style>
+    :root { color-scheme: light; }
+    * { box-sizing: border-box; }
+    body { margin: 0; font: 15px/1.45 "Microsoft YaHei", "Malgun Gothic", system-ui, sans-serif; background: #f4f6fb; color: #1c2434; }
+    .wrap { max-width: 520px; margin: 0 auto; background: #fff; min-height: 100vh; box-shadow: 0 0 24px #0002; }
+    header { background: linear-gradient(135deg, #ff7a1a, #ff4d2e); color: #fff; padding: 14px 16px 12px; }
+    .logo { font-size: 22px; font-weight: 800; letter-spacing: 1px; }
+    nav { display: flex; gap: 14px; margin-top: 10px; font-size: 14px; flex-wrap: wrap; }
+    nav a { color: #fff; text-decoration: none; opacity: .96; }
+    .search { display: flex; gap: 8px; padding: 12px 16px; background: #fff7f1; border-bottom: 1px solid #ffe1cf; }
+    .search input { flex: 1; min-width: 0; border: 1px solid #ffd0b5; border-radius: 10px; padding: 9px 11px; font: inherit; }
+    .search button { border: 0; border-radius: 10px; padding: 9px 16px; background: #ff5b2c; color: #fff; font: inherit; font-weight: 700; }
+    .ticker { margin: 12px 16px; padding: 9px 12px; border-radius: 10px; background: #fff2e8; color: #b54112; font-weight: 700; overflow: hidden; white-space: nowrap; }
+    h2 { font-size: 17px; margin: 16px 16px 8px; }
+    .comic-list { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; padding: 0 16px 8px; }
+    .comic-item { display: block; color: inherit; text-decoration: none; background: #fafbff; border: 1px solid #e6eaf3; border-radius: 10px; overflow: hidden; }
+    .comic-item img { display: block; width: 100%; height: 140px; object-fit: cover; }
+    .comic-item strong { display: block; padding: 7px 8px 0; font-size: 13px; }
+    .comic-item span { display: block; padding: 2px 8px 8px; font-size: 11px; color: #6b7690; }
+    .chapters { margin: 8px 16px 14px; padding: 0; list-style: none; border: 1px solid #e6eaf3; border-radius: 10px; overflow: hidden; }
+    .chapters li { border-bottom: 1px solid #eef1f7; }
+    .chapters li:last-child { border-bottom: 0; }
+    .chapters a { display: flex; justify-content: space-between; padding: 11px 12px; color: #23314d; text-decoration: none; }
+    .read-btn { display: block; margin: 4px 16px 18px; text-align: center; background: #ff5b2c; color: #fff; text-decoration: none; padding: 12px; border-radius: 12px; font-weight: 800; }
+    footer { padding: 14px 16px 26px; color: #8a93a6; font-size: 12px; border-top: 1px solid #eef1f7; }
+  </style>
+  <script src="mock-browser.js"></script>
+  <script src="content.js" defer></script>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div class="logo">腾讯动漫</div>
+      <nav>
+        <a href="#">首页</a>
+        <a href="#">日漫</a>
+        <a href="#">韩漫</a>
+        <a href="#">排行榜</a>
+        <a href="#">手机版</a>
+      </nav>
+    </header>
+    <div class="search">
+      <input type="text" placeholder="请输入作品名称">
+      <button type="button">搜索</button>
+    </div>
+    <div class="ticker" id="ticker">限时免费 · 每日更新</div>
+    <h2>热门推荐</h2>
+    <div class="comic-list">
+      <a class="comic-item" href="#"><img class="cover" alt="斗破苍穹" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='300' height='400'%3E%3Crect width='300' height='400' fill='%233b5b8c'/%3E%3Ccircle cx='150' cy='150' r='80' fill='%23ffd166'/%3E%3Crect x='0' y='280' width='300' height='120' fill='%231d2b45'/%3E%3C/svg%3E"><strong>斗破苍穹</strong><span>更新至第12话</span></a>
+      <a class="comic-item" href="#"><img class="cover" alt="一人之下" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='300' height='400'%3E%3Crect width='300' height='400' fill='%235d3b8c'/%3E%3Ccircle cx='150' cy='150' r='80' fill='%23a5f3fc'/%3E%3Crect x='0' y='280' width='300' height='120' fill='%23251a3d'/%3E%3C/svg%3E"><strong>一人之下</strong><span>更新至第580话</span></a>
+      <a class="comic-item" href="#"><img class="cover" alt="狐妖小红娘" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='300' height='400'%3E%3Crect width='300' height='400' fill='%238c3b55'/%3E%3Ccircle cx='150' cy='150' r='80' fill='%23fecdd3'/%3E%3Crect x='0' y='280' width='300' height='120' fill='%233d1a25'/%3E%3C/svg%3E"><strong>狐妖小红娘</strong><span>更新至第460话</span></a>
+    </div>
+    <h2>最新更新</h2>
+    <ul class="chapters chapter-list">
+      <li><a href="#"><span><span>第</span><span>1</span><span>话</span></span><span>斗破苍穹</span></a></li>
+      <li><a href="#"><span>第2话</span><span>一人之下</span></a></li>
+      <li><a href="#"><span>第3话</span><span>狐妖小红娘</span></a></li>
+    </ul>
+    <a class="read-btn" href="#">开始阅读</a>
+    <footer><p>腾讯动漫 版权所有</p></footer>
+  </div>
+  <script>
+    // Simulate a "moving" dynamic interface: the text node is updated in place.
+    const tickerText = document.getElementById('ticker').firstChild;
+    const announcements = ['限时免费 · 每日更新', '新番上线 · 限时免费', '热门排行'];
+    let tickerIndex = 0;
+    setInterval(() => {
+      tickerIndex = (tickerIndex + 1) % announcements.length;
+      tickerText.nodeValue = announcements[tickerIndex];
+    }, 1200);
+  </script>
+</body>
+</html>
