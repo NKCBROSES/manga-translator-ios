@@ -492,8 +492,14 @@ function chapterAddress(href) {
   if (domain === 'komiku.org' && /-chapter-\d+(?:[.-]\d+)?\/?$/i.test(path)) return true;
   if (domain === 'kuaikanmanhua.com' && /^\/(?:webs\/comic-next|web\/comic)\/\d+\/?$/.test(path)) return true;
   if (/\/(?:chapters?|episodes?|chapitre|cap[ií]tulo|capitolo)[-_]?(?:list|index|archive)s?(?:\/|$)/i.test(path)) return null;
-  return /\/(?:chapters?|chapitre|cap[ií]tulo|capitolo|bab|episodes?|episodio|ch)[-_.\/]\d|\/(?:read(?:er)?|viewer)\/.+|\/novel\/\d+\/\d+|\/works\/\d+\/episodes\/\d+|\/(?:n|k)\d{4}[a-z]+\/\d+/i.test(path) ||
-    (/\/view(?:er)?\/?$/i.test(path) && [...url.searchParams.keys()].some(key => /episode|chapter/i.test(key))) ||
+  if (/\/(?:chapters?|chapitre|cap[ií]tulo|capitolo|bab|episodes?|episodio|ch)[-_.\/]\d|\/(?:read(?:er)?|viewer)\/.+|\/novel\/\d+\/\d+|\/works\/\d+\/episodes\/\d+|\/(?:n|k)\d{4}[a-z]+\/\d+/i.test(path)) return true;
+  // Page-index readers without the word "chapter": /read/<id>/<page>,
+  // /viewer/<id>/<page>, /p/2, /page/2, ?page=2, ?p=3, ?index=4 on reader paths.
+  if (/\/(?:read(?:er)?|view(?:er)?|watch|online|comic|manga|manhwa|manhua)\/[^/?#]+\/\d+(?:\/|$)/i.test(path)) return true;
+  if (/\/p\/\d+(?:\/|$)/i.test(path) || /\/page\/\d+(?:\/|$)/i.test(path)) return true;
+  if (/\/(?:read(?:er)?|view(?:er)?|watch|online|comic|manga|manhwa|manhua|chapters?|episodes?)\b/i.test(path) &&
+      [...url.searchParams.entries()].some(([key, value]) => /^(?:page|p|pg|index|idx|chapter|ch|episode|ep|part|num|view)$/i.test(key) && /^\d+$/.test(value || ''))) return true;
+  return (/\/view(?:er)?\/?$/i.test(path) && [...url.searchParams.keys()].some(key => /episode|chapter|page|^p$/i.test(key))) ||
     (domain === 'mangadex.org' && /^\/chapter\/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?:\/|$)/i.test(path)) ||
     ((domain === 'comic.naver.com' || domain === 'm.comic.naver.com') && /\/(?:webtoon|bestChallenge)\/detail\/?$/i.test(path) && /^\d+$/.test(url.searchParams.get('no') ?? '')) ||
     (domain === 'novel.naver.com' && /^\/webnovel\/detail\/?$/i.test(path) && /^\d+$/.test(url.searchParams.get('volumeNo') ?? ''));
@@ -523,7 +529,8 @@ const READER_SELECTORS = {
 const BUILTIN_READER_SELECTOR = READER_SELECTORS[DOMAIN] || READER_SELECTORS[DOMAIN.split('.').slice(-2).join('.')] || '';
 const BASE_MANGA_SELECTOR =
   '#_imageList img,#readerarea img,#reader img,.reading-content img,.chapter-images img,.reader-image img,#viewer img,.viewer_img img,.chapter-content img,.container-chapter-reader img,[data-testid*="page"] img,.page-break img,' +
-  'img.wp-manga-chapter-img,img[data-image-paged],[class*="reader"] img,[id*="reader"] img,[class*="chapter"] img,[id*="chapter"] img,[class*="viewer"] img,[id*="viewer"] img';
+  'img.wp-manga-chapter-img,img[data-image-paged],img[data-page],img.page-image,img.chapter-img,img.comic-page-img,[class*="reader"] img,[id*="reader"] img,[class*="chapter"] img,[id*="chapter"] img,[class*="viewer"] img,[id*="viewer"] img,' +
+  '[class*="page-image"] img,[class*="comic-page"] img,[data-reader] img,[data-chapter] img,.comic-images img,.chapter-img img,.page-image img,.viewer-area img,.reader-area img';
 const BASE_NOVEL_SELECTOR = '#chapter-content,#chapterContent,#chaptercontent,#chapter-text,#chr-content,.chr-c,.chapter-content,.chapter_content,.chapter-inner,.chapter-text,.reading-content,.reading-area,.chapter-body,.reader-content,.text-left.w-full,.episode-content,.widget-episodeBody,#novel_honbun,.p-novel__text,.showtxt,.fr-view,main article,article';
 // Overridable from remote/config.json without reinstalling the app.
 let READER_SELECTOR = BUILTIN_READER_SELECTOR;
@@ -557,14 +564,59 @@ function applyContentConfig(config) {
 const PEPPER_EPISODE = /^\/[^/]+\/webcomic\/ep\d+_[^/]+\.html$/i;
 const INN_CHAPTER = /^\/\d{4}\/\d{2}\/\d{2}\/(?:rw)?\d[\w.-]*\/?$/i;
 
+function pageTitleChapter() {
+  return /(?:\bchapter|\bepisode|\bch\.?|\bvol(?:ume)?|\bpage)[-_.:#\s]*\d+/i.test(document.title || '') ||
+    [...document.querySelectorAll('h1,h2,h3')].slice(0, 8).some(el =>
+      !el.closest('nav,aside,footer,a,form') && /(?:\bchapter|\bepisode|\bch\.?|\bvol(?:ume)?)[-_.:#\s]*\d+/i.test(el.textContent || ''));
+}
+
+function hasVisiblePageImage() {
+  return [...document.images].some(img => {
+    try {
+      if (!visible(img) || !isComicPage(img)) return false;
+      const rect = img.getBoundingClientRect();
+      if (rect.width < 160) return false;
+      return !img.closest('nav,header,footer,aside,[role=navigation],.comments,.recommendations,.related,.popular,.sidebar');
+    } catch { return false; }
+  });
+}
+
+function readerControlSignals() {
+  if (document.querySelector('#single-pager,select[class*="page"],select[id*="page"],select[class*="pager"],a[rel="next"],[class*="page-next"],[class*="next-page"],[id*="next-page"],.nav-next a,[class*="chapter-next"],[class*="next-chapter"],[data-page],[data-image-paged]')) return true;
+  const nodes = [...document.querySelectorAll('select option,.pager span,.pagination span,[class*="page"] span,[class*="page"] a,[class*="pager"] option')].slice(0, 120);
+  return nodes.some(el => {
+    const text = String(el.textContent || '').replace(/\s+/g, ' ').trim();
+    return /^\d{1,5}\s*\/\s*\d{1,5}$/.test(text) || /^(?:page|стр\.?|страница)\s*\d{1,5}(?:\s*(?:of|\/|из)\s*\d{1,5})?$/i.test(text);
+  });
+}
+
+function readerContainerHit() {
+  return Boolean(document.querySelector(
+    '.wp-manga-chapter-img,[data-image-paged],.reading-content,.chapter-images,.container-chapter-reader,.reader-area,.viewer-area,' +
+    '[id*="reader"] img,[class*="reader"] img,[id*="viewer"] img,[class*="viewer"] img,[class*="chapter"] img,[id*="chapter"] img,[data-reader] img,[data-chapter] img'
+  ));
+}
+
+/** Unknown reader site: a real visible page image plus reader controls/container. */
+function readerPageGuess() {
+  if (isRussianPage()) return false;
+  if (!hasVisiblePageImage()) return false;
+  return readerControlSignals() || readerContainerHit();
+}
+
 function chapterDetected() {
   const route = chapterAddress(location.href);
-  if (route !== false) return Boolean(route) || headingChapterTitle();
-  if (headingChapterTitle()) return true;
-  // Paginated readers often put the chapter number only in <title> or use
-  // arbitrary URLs; also accept a clear reader container with a page image.
-  if (/(?:\bchapter|\bepisode|\bch\.?|\bvol(?:ume)?)[-_.:#\s]*\d+/i.test(document.title || '')) return true;
-  return Boolean(document.querySelector('.wp-manga-chapter-img,[data-image-paged],.reading-content,.chapter-images,.container-chapter-reader,[id*="reader"] img,[class*="reader"] img'));
+  if (route !== false) return Boolean(route) || headingChapterTitle() || pageTitleChapter();
+  if (headingChapterTitle() || pageTitleChapter()) return true;
+  if (readerContainerHit()) return true;
+  if (readerPageGuess()) return true;
+  // Page index in URL even without the word "chapter" (query style ?page=3 on
+  // a generic viewer or /p/2 path).
+  try {
+    const u = new URL(location.href);
+    if (/\/p\/\d+(?:\/|$)/i.test(u.pathname) || /\/page\/\d+(?:\/|$)/i.test(u.pathname)) return true;
+  } catch { /* ignore */ }
+  return false;
 }
 
 function headingChapterTitle() {
@@ -582,10 +634,16 @@ function isComicPage(img) {
     img.matches(activeMangaSelector() + ',.webcomic-page img,.main-width img.imgholder,picture img[alt*=" Page "]');
 }
 
+function isPageLikeImage(img) {
+  const meta = [img.className, img.id, img.alt, img.title, img.getAttribute('aria-label'), img.getAttribute('data-src'), img.getAttribute('src')].join(' ');
+  return /chapter|page|manga|manhwa|manhua|comic|scan|raw|wp-manga|reading-content|page-image|viewer|reader/i.test(meta);
+}
+
 function hasDeferredImage(img) {
-  return (!img.complete && Boolean(img.src || img.srcset)) || img.loading === 'lazy' || img.dataset.src || img.dataset.original || img.dataset.srcset ||
-    img.dataset.lazySrc || img.dataset.lazySrcset || img.dataset.url ||
-    Boolean(img.closest('picture')?.querySelector('source[data-srcset]'));
+  return (!img.complete && Boolean(img.src || img.srcset)) || img.loading === 'lazy' ||
+    img.dataset.src || img.dataset.original || img.dataset.originalSrc || img.dataset.srcset || img.dataset.lazy ||
+    img.dataset.lazySrc || img.dataset.lazySrcset || img.dataset.url || img.dataset.image || img.dataset.full ||
+    Boolean(img.closest('picture')?.querySelector('source[data-srcset],source[data-src],source[srcset]'));
 }
 
 function comicAllowed() {
@@ -608,9 +666,12 @@ function comicImages(includePending = false) {
     !img.closest('nav,header,footer,aside,[role=navigation],.comments,.recommendations'));
   const strong = collect(document.querySelectorAll(selector), includePending);
   if (strong.length || pepper || READER_SELECTOR) return strong;
+  // Lazy/obscure selectors: accept page-like images by class/id/alt/src hints.
+  const hinted = collect([...document.images].filter(isPageLikeImage), includePending);
+  if (hinted.length) return hinted;
   const fallback = CATALOG_MANGA
-    ? 'main img,article img,img[data-src],img[data-srcset],img[alt*="page" i],img[alt*="chapter" i]'
-    : 'main img,article img,img[data-src],img[data-srcset]';
+    ? 'main img,article img,img[data-src],img[data-srcset],img[data-original],img[data-lazy-src],img[alt*="page" i],img[alt*="chapter" i]'
+    : 'main img,article img,img[data-src],img[data-srcset],img[data-original],img[data-lazy-src]';
   // Do not reject pages wrapped in navigation links: paginated readers often
   // put the single page image inside <a> (previous/next page overlay).
   return collect(document.querySelectorAll(fallback), includePending);
@@ -750,7 +811,7 @@ async function resolveCleanSource(img) {
   }
   traceDiag('Картинка: прямое чтение недоступно (кросс-домен), пробую загрузку');
   const urls = [];
-  for (const candidate of [img.currentSrc, img.dataset && img.dataset.original, img.dataset && img.dataset.src, img.dataset && img.dataset.lazySrc, img.src]) {
+  for (const candidate of [img.currentSrc, img.dataset && img.dataset.original, img.dataset && img.dataset.originalSrc, img.dataset && img.dataset.src, img.dataset && img.dataset.lazySrc, img.dataset && img.dataset.lazy, img.dataset && img.dataset.url, img.dataset && img.dataset.image, img.dataset && img.dataset.full, img.src]) {
     if (!candidate) continue;
     try {
       const abs = new URL(candidate, document.baseURI || location.href).href;
@@ -3140,11 +3201,20 @@ async function initContent() {
   window.visualViewport?.addEventListener('scroll', placeButton);
   addEventListener('popstate', scheduleDetect);
   addEventListener('hashchange', scheduleDetect);
+  addEventListener('pageshow', scheduleDetect);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) scheduleDetect(); });
   document.addEventListener('load', event => { if (event.target instanceof HTMLImageElement) scheduleDetect(); }, true);
+  document.addEventListener('click', () => setTimeout(scheduleDetect, 120), true);
+  document.addEventListener('touchend', () => setTimeout(scheduleDetect, 180), { capture: true, passive: true });
+  // Some SPA readers change URL/page without mutating attributes we observe.
+  let lastSeenHref = location.href;
+  setInterval(() => {
+    if (location.href !== lastSeenHref) { lastSeenHref = location.href; scheduleDetect(); }
+  }, 500);
   const target = document.body || document.documentElement;
   new MutationObserver(scheduleDetect).observe(target, {
     childList: true, subtree: true, attributes: true,
-    attributeFilter: ['src', 'srcset', 'data-src', 'data-srcset', 'data-original', 'data-lazy-src', 'data-lazy-srcset', 'data-url']
+    attributeFilter: ['src', 'srcset', 'data-src', 'data-srcset', 'data-original', 'data-original-src', 'data-lazy', 'data-lazy-src', 'data-lazy-srcset', 'data-url', 'data-image', 'data-full', 'data-page']
   });
 }
 

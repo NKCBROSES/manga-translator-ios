@@ -922,11 +922,20 @@ async function initContent() {
   window.visualViewport?.addEventListener('scroll', placeButton);
   addEventListener('popstate', scheduleDetect);
   addEventListener('hashchange', scheduleDetect);
+  addEventListener('pageshow', scheduleDetect);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) scheduleDetect(); });
   document.addEventListener('load', event => { if (event.target instanceof HTMLImageElement) scheduleDetect(); }, true);
+  document.addEventListener('click', () => setTimeout(scheduleDetect, 120), true);
+  document.addEventListener('touchend', () => setTimeout(scheduleDetect, 180), { capture: true, passive: true });
+  // Some SPA readers change URL/page without mutating attributes we observe.
+  let lastSeenHref = location.href;
+  setInterval(() => {
+    if (location.href !== lastSeenHref) { lastSeenHref = location.href; scheduleDetect(); }
+  }, 500);
   const target = document.body || document.documentElement;
   new MutationObserver(scheduleDetect).observe(target, {
     childList: true, subtree: true, attributes: true,
-    attributeFilter: ['src', 'srcset', 'data-src', 'data-srcset', 'data-original', 'data-lazy-src', 'data-lazy-srcset', 'data-url']
+    attributeFilter: ['src', 'srcset', 'data-src', 'data-srcset', 'data-original', 'data-original-src', 'data-lazy', 'data-lazy-src', 'data-lazy-srcset', 'data-url', 'data-image', 'data-full', 'data-page']
   });
 }
 

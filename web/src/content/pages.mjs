@@ -82,7 +82,7 @@ async function resolveCleanSource(img) {
   }
   traceDiag('Картинка: прямое чтение недоступно (кросс-домен), пробую загрузку');
   const urls = [];
-  for (const candidate of [img.currentSrc, img.dataset && img.dataset.original, img.dataset && img.dataset.src, img.dataset && img.dataset.lazySrc, img.src]) {
+  for (const candidate of [img.currentSrc, img.dataset && img.dataset.original, img.dataset && img.dataset.originalSrc, img.dataset && img.dataset.src, img.dataset && img.dataset.lazySrc, img.dataset && img.dataset.lazy, img.dataset && img.dataset.url, img.dataset && img.dataset.image, img.dataset && img.dataset.full, img.src]) {
     if (!candidate) continue;
     try {
       const abs = new URL(candidate, document.baseURI || location.href).href;
