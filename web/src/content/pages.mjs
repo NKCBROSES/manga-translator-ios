@@ -480,7 +480,7 @@ function sampleBackground(sourceEl, W, H, bbox) {
 // or artwork). The patch is a small transparent PNG that covers only the
 // original glyph areas plus a one-pixel original-color ring.
 
-function eraseMaskRects(block) {
+function eraseMaskRectsLegacy(block) {
   const rects = [];
   if (block.bubble) {
     const b = block.bubble;
@@ -502,13 +502,13 @@ function eraseMaskRects(block) {
   return rects;
 }
 
-function attachErasePatches(sourceEl, W, H, blocks) {
+function attachErasePatchesLegacy(sourceEl, W, H, blocks) {
   const PATCH_MAX = 120;
   const toHex = (r, g, b) => '#' + [r, g, b].map(v => Math.max(0, Math.min(255, Math.round(v))).toString(16).padStart(2, '0')).join('');
   const lumOf = (r, g, b) => (r * 299 + g * 587 + b * 114) / 1000;
   for (const block of blocks) {
     try {
-      const rects = eraseMaskRects(block);
+      const rects = eraseMaskRectsLegacy(block);
       let ux1 = 1, uy1 = 1, ux2 = 0, uy2 = 0;
       for (const [x1, y1, x2, y2] of rects) {
         if (![x1, y1, x2, y2].every(Number.isFinite) || x2 <= x1 || y2 <= y1) continue;

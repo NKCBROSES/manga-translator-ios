@@ -1139,7 +1139,7 @@ function sampleBackground(sourceEl, W, H, bbox) {
 // or artwork). The patch is a small transparent PNG that covers only the
 // original glyph areas plus a one-pixel original-color ring.
 
-function eraseMaskRects(block) {
+function eraseMaskRectsLegacy(block) {
   const rects = [];
   if (block.bubble) {
     const b = block.bubble;
@@ -1161,13 +1161,13 @@ function eraseMaskRects(block) {
   return rects;
 }
 
-function attachErasePatches(sourceEl, W, H, blocks) {
+function attachErasePatchesLegacy(sourceEl, W, H, blocks) {
   const PATCH_MAX = 120;
   const toHex = (r, g, b) => '#' + [r, g, b].map(v => Math.max(0, Math.min(255, Math.round(v))).toString(16).padStart(2, '0')).join('');
   const lumOf = (r, g, b) => (r * 299 + g * 587 + b * 114) / 1000;
   for (const block of blocks) {
     try {
-      const rects = eraseMaskRects(block);
+      const rects = eraseMaskRectsLegacy(block);
       let ux1 = 1, uy1 = 1, ux2 = 0, uy2 = 0;
       for (const [x1, y1, x2, y2] of rects) {
         if (![x1, y1, x2, y2].every(Number.isFinite) || x2 <= x1 || y2 <= y1) continue;
@@ -1383,6 +1383,282 @@ async function prepareMangaPage(img, index) {
     };
   } finally {
     clean.cleanup();
+  }
+}
+
+
+// ---- content/patches.mjs ----
+// Background erasing patches: remove only the original lettering pixels and
+// restore them from immediately neighbouring pixels. Unlike the first version
+// (which masked whole text lines and smeared a large rectangle of artwork),
+// non-bubble blocks are refined with a pixel-contrast mask inside their line
+// boxes, so art/paper between letters, rows and outlines stays untouched.
+
+function maskRects(block) {
+  const rects = [];
+  if (block.bubble) {
+    const b = block.bubble;
+    if (b.flatTitle) {
+      rects.push([b.bbox.x, b.bbox.y, b.bbox.x + b.bbox.w, b.bbox.y + b.bbox.h]);
+    } else if (b.ink && Array.isArray(b.ink.runs)) {
+      for (const r of b.ink.runs) rects.push(r);
+    }
+    if (!rects.length && Array.isArray(block.lines)) {
+      for (const line of block.lines) rects.push([line.x, line.y, line.x + line.w, line.y + line.h]);
+    }
+  } else if (Array.isArray(block.lines) && block.lines.length) {
+    for (const line of block.lines) rects.push([line.x, line.y, line.x + line.w, line.y + line.h]);
+  }
+  if (!rects.length) {
+    const bb = block.bbox;
+    rects.push([bb.x, bb.y, bb.x + bb.w, bb.y + bb.h]);
+  }
+  return rects;
+}
+
+/** Nearest-unmasked-pixel interpolation in 4 directions (inverse-square distance). */
+function directionalBlend(orig, unknown, pw, ph, scratch) {
+  const n = pw * ph;
+  const accR = scratch.r, accG = scratch.g, accB = scratch.b, accW = scratch.w;
+  accR.fill(0, 0, n); accG.fill(0, 0, n); accB.fill(0, 0, n); accW.fill(0, 0, n);
+  const add = (idx, src, dist) => {
+    const w = 1 / (dist * dist);
+    accR[idx] += orig[src * 4] * w;
+    accG[idx] += orig[src * 4 + 1] * w;
+    accB[idx] += orig[src * 4 + 2] * w;
+    accW[idx] += w;
+  };
+  for (let x = 0; x < pw; x++) {
+    let last = -1, dist = 0;
+    for (let y = 0; y < ph; y++) {
+      const i = y * pw + x;
+      if (!unknown[i]) { last = i; dist = 0; }
+      else if (last >= 0) add(i, last, ++dist);
+    }
+    last = -1; dist = 0;
+    for (let y = ph - 1; y >= 0; y--) {
+      const i = y * pw + x;
+      if (!unknown[i]) { last = i; dist = 0; }
+      else if (last >= 0) add(i, last, ++dist);
+    }
+  }
+  for (let y = 0; y < ph; y++) {
+    let last = -1, dist = 0;
+    for (let x = 0; x < pw; x++) {
+      const i = y * pw + x;
+      if (!unknown[i]) { last = i; dist = 0; }
+      else if (last >= 0) add(i, last, ++dist);
+    }
+    last = -1; dist = 0;
+    for (let x = pw - 1; x >= 0; x--) {
+      const i = y * pw + x;
+      if (!unknown[i]) { last = i; dist = 0; }
+      else if (last >= 0) add(i, last, ++dist);
+    }
+  }
+  return { accR, accG, accB, accW };
+}
+
+function attachErasePatches(sourceEl, W, H, blocks) {
+  const PATCH_MAX = 180;
+  const maxN = PATCH_MAX * PATCH_MAX + 16;
+  const scratch = {
+    r: new Float32Array(maxN), g: new Float32Array(maxN),
+    b: new Float32Array(maxN), w: new Float32Array(maxN)
+  };
+  const toHex = (r, g, b) => '#' + [r, g, b].map(v => Math.max(0, Math.min(255, Math.round(v))).toString(16).padStart(2, '0')).join('');
+  const lumOf = (r, g, b) => (r * 299 + g * 587 + b * 114) / 1000;
+  for (const block of blocks) {
+    try {
+      const rects = maskRects(block);
+      let ux1 = 1, uy1 = 1, ux2 = 0, uy2 = 0;
+      for (const [x1, y1, x2, y2] of rects) {
+        if (![x1, y1, x2, y2].every(Number.isFinite) || x2 <= x1 || y2 <= y1) continue;
+        ux1 = Math.min(ux1, x1); uy1 = Math.min(uy1, y1);
+        ux2 = Math.max(ux2, x2); uy2 = Math.max(uy2, y2);
+      }
+      if (ux2 <= ux1 || uy2 <= uy1) continue;
+      const x1 = Math.max(0, ux1 * W), y1 = Math.max(0, uy1 * H);
+      const x2 = Math.min(W, ux2 * W), y2 = Math.min(H, uy2 * H);
+      const spanX = Math.max(1, x2 - x1), spanY = Math.max(1, y2 - y1);
+      const padPx = Math.max(8, Math.min(48, Math.max(spanX * 0.04, spanY * 0.12)));
+      const rx1 = Math.max(0, x1 - padPx), ry1 = Math.max(0, y1 - padPx);
+      const rx2 = Math.min(W, x2 + padPx), ry2 = Math.min(H, y2 + padPx);
+      const fullW = rx2 - rx1, fullH = ry2 - ry1;
+      if (fullW < 4 || fullH < 4) continue;
+      const scale = Math.min(1, PATCH_MAX / Math.max(fullW, fullH));
+      const pw = Math.max(6, Math.round(fullW * scale));
+      const ph = Math.max(6, Math.round(fullH * scale));
+      const n = pw * ph;
+      const crop = document.createElement('canvas');
+      crop.width = pw; crop.height = ph;
+      const cctx = crop.getContext('2d', { willReadFrequently: true });
+      if (!cctx) continue;
+      cctx.imageSmoothingEnabled = true;
+      cctx.imageSmoothingQuality = 'high';
+      cctx.drawImage(sourceEl, rx1, ry1, fullW, fullH, 0, 0, pw, ph);
+      const imageData = cctx.getImageData(0, 0, pw, ph);
+      const orig = imageData.data;
+      crop.width = crop.height = 1;
+
+      const toPatchX = value => (value * W - rx1) / fullW * pw;
+      const toPatchY = value => (value * H - ry1) / fullH * ph;
+      const fillRects = (target, expand) => {
+        for (const [mx1, my1, mx2, my2] of rects) {
+          if (![mx1, my1, mx2, my2].every(Number.isFinite) || mx2 <= mx1 || my2 <= my1) continue;
+          const ax = Math.max(0, Math.floor(toPatchX(mx1)) - expand);
+          const bx = Math.min(pw - 1, Math.ceil(toPatchX(mx2)) + expand);
+          const ay = Math.max(0, Math.floor(toPatchY(my1)) - expand);
+          const by = Math.min(ph - 1, Math.ceil(toPatchY(my2)) + expand);
+          for (let y = ay; y <= by; y++) for (let x = ax; x <= bx; x++) target[y * pw + x] = 1;
+        }
+      };
+
+      const precise = Boolean(block.bubble && block.bubble.ink && !block.bubble.letters && !block.bubble.flatTitle);
+      let mask;
+      if (precise) {
+        // Pixel-precise ink runs from enclosedInk: already only glyph pixels.
+        mask = new Uint8Array(n);
+        fillRects(mask, 1);
+      } else {
+        // Candidate text boxes, then keep only pixels that really contrast
+        // with the background predicted from outside those boxes.
+        const candidate = new Uint8Array(n);
+        fillRects(candidate, 2);
+        const pred = directionalBlend(orig, candidate, pw, ph, scratch);
+        const diffs = new Float32Array(n);
+        let maxDiff = 0;
+        for (let i = 0; i < n; i++) {
+          if (!candidate[i]) continue;
+          const w = pred.accW[i];
+          if (w <= 0) continue;
+          const r = orig[i * 4], g = orig[i * 4 + 1], b = orig[i * 4 + 2];
+          const d = Math.max(
+            Math.abs(r - pred.accR[i] / w),
+            Math.abs(g - pred.accG[i] / w),
+            Math.abs(b - pred.accB[i] / w)
+          );
+          diffs[i] = d;
+          if (d > maxDiff) maxDiff = d;
+        }
+        const strongThr = Math.max(38, Math.min(68, maxDiff * 0.35));
+        const weakThr = Math.max(16, Math.min(30, maxDiff * 0.11));
+        const strong = new Uint8Array(n);
+        let strongCount = 0;
+        for (let i = 0; i < n; i++) {
+          if (candidate[i] && diffs[i] >= strongThr) { strong[i] = 1; strongCount++; }
+        }
+        if (strongCount < 4) {
+          // Low-contrast text: fall back to a tighter candidate mask.
+          mask = candidate;
+        } else {
+          const weak = new Uint8Array(n);
+          for (let i = 0; i < n; i++) if (candidate[i] && diffs[i] >= weakThr) weak[i] = 1;
+          mask = strong;
+          // Grow through weak outline/glow/anti-alias pixels only, 2 pixels max.
+          for (let pass = 0; pass < 2; pass++) {
+            const before = mask.slice();
+            for (let y = 0; y < ph; y++) for (let x = 0; x < pw; x++) {
+              const i = y * pw + x;
+              if (!before[i]) continue;
+              for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+                if (!dx && !dy) continue;
+                const nx = x + dx, ny = y + dy;
+                if (nx < 0 || ny < 0 || nx >= pw || ny >= ph) continue;
+                const ni = ny * pw + nx;
+                if (weak[ni]) mask[ni] = 1;
+              }
+            }
+          }
+        }
+      }
+
+      const masked = [];
+      for (let i = 0; i < n; i++) if (mask[i]) masked.push(i);
+      if (!masked.length) continue;
+      // Ring of untouched original pixels around the mask: colour reference and
+      // seamless edge when the transparent PNG is scaled back onto the page.
+      const ring = new Uint8Array(n);
+      for (let y = 0; y < ph; y++) for (let x = 0; x < pw; x++) {
+        const i = y * pw + x;
+        if (mask[i]) continue;
+        let touches = false;
+        for (let dy = -1; dy <= 1 && !touches; dy++) for (let dx = -1; dx <= 1; dx++) {
+          const nx = x + dx, ny = y + dy;
+          if (nx < 0 || ny < 0 || nx >= pw || ny >= ph) continue;
+          if (mask[ny * pw + nx]) { touches = true; break; }
+        }
+        if (touches) ring[i] = 1;
+      }
+      let bgR = 0, bgG = 0, bgB = 0, bgCount = 0;
+      let minRing = 255, maxRing = 0;
+      for (let i = 0; i < n; i++) {
+        if (!ring[i]) continue;
+        const r = orig[i * 4], g = orig[i * 4 + 1], b = orig[i * 4 + 2];
+        bgR += r; bgG += g; bgB += b; bgCount++;
+        const l = lumOf(r, g, b);
+        if (l < minRing) minRing = l;
+        if (l > maxRing) maxRing = l;
+      }
+      if (!bgCount) { bgR = 255; bgG = 255; bgB = 255; bgCount = 1; }
+      const bg = [bgR / bgCount, bgG / bgCount, bgB / bgCount];
+      const bgLum = lumOf(bg[0], bg[1], bg[2]);
+      let inkW = 0, inkR = 0, inkG = 0, inkB = 0;
+      for (const i of masked) {
+        const r = orig[i * 4], g = orig[i * 4 + 1], b = orig[i * 4 + 2];
+        const dist = Math.max(Math.abs(r - bg[0]), Math.abs(g - bg[1]), Math.abs(b - bg[2]));
+        if (dist < 50) continue;
+        const w = dist * dist;
+        inkR += r * w; inkG += g * w; inkB += b * w; inkW += w;
+      }
+      let ink = inkW > 0 ? [inkR / inkW, inkG / inkW, inkB / inkW] : (bgLum > 128 ? [22, 22, 22] : [255, 255, 255]);
+      let inkLum = lumOf(ink[0], ink[1], ink[2]);
+      if (Math.abs(inkLum - bgLum) < 55) {
+        ink = bgLum > 128 ? [22, 22, 22] : [255, 255, 255];
+        inkLum = lumOf(ink[0], ink[1], ink[2]);
+      }
+      // Restore masked glyph pixels from the nearest untouched pixels around
+      // them (often 1-3 px away), so the surrounding art/texture is preserved.
+      const fill = directionalBlend(orig, mask, pw, ph, scratch);
+      const outCanvas = document.createElement('canvas');
+      outCanvas.width = pw; outCanvas.height = ph;
+      const octx = outCanvas.getContext('2d');
+      if (!octx) continue;
+      const outImage = octx.createImageData(pw, ph);
+      const out = outImage.data;
+      for (let i = 0; i < n; i++) {
+        const p = i * 4;
+        if (mask[i]) {
+          const w = fill.accW[i];
+          if (w > 0) {
+            out[p] = Math.round(fill.accR[i] / w);
+            out[p + 1] = Math.round(fill.accG[i] / w);
+            out[p + 2] = Math.round(fill.accB[i] / w);
+          } else {
+            out[p] = Math.round(ink[0]); out[p + 1] = Math.round(ink[1]); out[p + 2] = Math.round(ink[2]);
+          }
+          out[p + 3] = 255;
+        } else if (ring[i]) {
+          out[p] = orig[p]; out[p + 1] = orig[p + 1]; out[p + 2] = orig[p + 2]; out[p + 3] = 255;
+        }
+      }
+      octx.putImageData(outImage, 0, 0);
+      const url = outCanvas.toDataURL('image/png');
+      outCanvas.width = outCanvas.height = 1;
+      block.erasePatch = { url, x: rx1 / W, y: ry1 / H, w: fullW / W, h: fullH / H };
+      const inkHex = toHex(ink[0], ink[1], ink[2]);
+      const bgHex = toHex(bg[0], bg[1], bg[2]);
+      if (block.bubble) {
+        block.bubble.background = bgHex;
+        if (!block.bubble.ink) block.bubble.ink = { center: [ux1 + (ux2 - ux1) / 2, uy1 + (uy2 - uy1) / 2], height: uy2 - uy1, runs: [], slanted: false };
+        block.bubble.ink.color = inkHex;
+      } else {
+        block.background = bgHex;
+      }
+      block.inkColor = inkHex;
+      const busy = (maxRing - minRing) > 95 || Math.abs(inkLum - bgLum) < 85;
+      block.halo = busy && (!block.bubble || (Boolean(block.bubble.letters) && !block.bubble.flatTitle));
+    } catch { /* keep the SVG fallback erasing */ }
   }
 }
 
@@ -1949,6 +2225,7 @@ let noteTimer = 0;
 let tapCount = 0;
 let tapTimer = 0;
 let detectTimer = 0;
+let profileRequestedKey = '';
 
 function ui(id) {
   return shadow ? shadow.getElementById(id) : null;
@@ -2186,6 +2463,38 @@ function bindButton() {
 // ---------------------------------------------------------------------------
 // Page translation: manga
 
+/** Asks the background worker to build the persistent series profile once. */
+function requestSeriesProfile(seriesKeyOverride, seriesTitleOverride, chapterTitleOverride) {
+  const mode = pageMode === 'novel' ? 'novel' : pageMode === 'manga' ? 'manga' : '';
+  if (!mode) return;
+  const seriesKey = seriesKeyOverride || seriesKeyFor({ domain: DOMAIN, pathname: location.pathname, title: document.title, mode });
+  if (!seriesKey || profileRequestedKey === seriesKey) return;
+  profileRequestedKey = seriesKey;
+  const metaContent = selectors => {
+    for (const selector of selectors) {
+      const el = document.querySelector(selector);
+      const value = el && (el.content || el.textContent || '');
+      if (value && String(value).trim()) return String(value).trim().slice(0, 1600);
+    }
+    return '';
+  };
+  const description = metaContent(['meta[name="description"]', 'meta[property="og:description"]', 'meta[name="twitter:description"]']);
+  const ogTitle = metaContent(['meta[property="og:title"]', 'meta[name="twitter:title"]']) || document.title || '';
+  const heading = [...document.querySelectorAll('h1,h2')].slice(0, 4)
+    .map(el => String(el.textContent || '').trim()).filter(Boolean).join(' | ').slice(0, 300);
+  traceDiag('Профиль серии: запрашиваю');
+  sendMessage({
+    type: 'mt-profile-ensure', seriesKey,
+    seriesTitle: seriesTitleOverride || comicSeriesTitle(document.title) || document.title || DOMAIN,
+    chapterTitle: chapterTitleOverride || String(document.title || '').trim().slice(0, 180),
+    description, heading, ogTitle, domain: DOMAIN, url: location.href
+  }, 35_000).then(() => traceDiag('Профиль серии: готов'))
+    .catch(error => {
+      profileRequestedKey = '';
+      traceDiag('Профиль серии: ошибка · ' + ((error && error.message) || error));
+    });
+}
+
 function addUnplaced(item, pageNumber) {
   const ru = String(item.ru || '').trim();
   const source = String(item.text || '');
@@ -2248,11 +2557,13 @@ async function translateManga(job, options = {}) {
   const seriesKey = seriesKeyFor({ domain: DOMAIN, pathname: location.pathname, title: document.title, mode: 'manga' });
   const seriesTitle = comicSeriesTitle(document.title) || document.title || DOMAIN;
   const chapterTitle = String(document.title || '').trim().slice(0, 180);
-  // Start with tiny batches so the first frames appear after a few seconds,
-  // then use larger batches: fewer model round-trips and more chapter context
-  // per request (the background worker still caps each model call at 48
-  // blocks / 2600 characters and retries omitted blocks in one extra request).
-  const BATCH_PLAN = [2, 4, 8];
+  requestSeriesProfile(seriesKey, seriesTitle, chapterTitle);
+  // Start with one page so the very first frame appears in seconds, then
+  // 2/4/8 and finally 10-page batches: fewer model round-trips and more
+  // chapter context per request (the background worker still caps each model
+  // call at 48 blocks / 2600 characters and retries omitted blocks once).
+  const BATCH_PLAN = [1, 2, 4, 8];
+  let firstLogSent = false;
   const batchSizeAt = index => index < BATCH_PLAN.length ? BATCH_PLAN[index] : 10;
   const PREP_CONCURRENCY = 2;
   const PREP_LOOKAHEAD = 10;
@@ -2389,6 +2700,12 @@ async function translateManga(job, options = {}) {
       processed.set(page.img, { src: page.source, at: Date.now(), placed: result.placed, unplaced: (result.unplaced || []).length });
       done++;
     }
+    if (!firstLogSent && done > 0) {
+      firstLogSent = true;
+      // Fire-and-forget: the first rendered batch journal (OCR/patch/prep and
+      // model timings) lands in the diagnostic channel without user action.
+      uploadLog('first-batch-done').catch(() => {});
+    }
     notify('Перевод главы · ' + done + ' из ' + total + (route ? ' · ' + route : ''), 0);
   }
   if (job.aborted) return;
@@ -2521,6 +2838,7 @@ async function translateNovel(job) {
   const seriesKey = seriesKeyFor({ domain: DOMAIN, pathname: location.pathname, title: document.title, mode: 'novel' });
   const seriesTitle = comicSeriesTitle(document.title) || document.title || DOMAIN;
   const chapterTitle = String(document.title || '').trim().slice(0, 180);
+  requestSeriesProfile(seriesKey, seriesTitle, chapterTitle);
   const total = records.length;
   const jobStarted = performance.now();
   let translated = 0;
@@ -2628,6 +2946,9 @@ function refreshMode() {
   if (supported) {
     button.hidden = false;
     placeButton();
+    // Build the series profile (Wikipedia + model genre/term knowledge) while
+    // the reader is still on the page, so the first translation already uses it.
+    requestSeriesProfile();
   } else {
     button.hidden = true;
     if (menu && !menu.hidden) closeMenu();

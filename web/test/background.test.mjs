@@ -277,6 +277,69 @@ test('background: imports keys from old JSON/TXT files and uploads sanitized log
   assert.equal((await bg.send({ type: 'mt-boot' })).lastLogUrl, 'https://dpaste.com/ABC123');
 });
 
+test('background: creates a wiki-grounded series profile once and injects it into translation', async () => {
+  const bg = createSandbox();
+  const calls = [];
+  bg.setFetch(async (url, options) => {
+    calls.push(String(url));
+    if (String(url).includes('en.wikipedia.org/w/api.php')) {
+      return new Response(JSON.stringify({ query: { search: [{ title: 'Murim', snippet: 'A martial arts world.' }] } }), {
+        status: 200, headers: { 'content-type': 'application/json' }
+      });
+    }
+    if (String(url).includes('en.wikipedia.org/api/rest_v1/page/summary/')) {
+      return new Response(JSON.stringify({ extract: 'Murim is a Korean martial arts genre.' }), {
+        status: 200, headers: { 'content-type': 'application/json' }
+      });
+    }
+    if (String(url).includes('api.groq.com')) {
+      const body = JSON.parse(options.body);
+      const prompt = body.messages[0].content;
+      if (prompt.includes('Составь постоянный профиль серии')) {
+        return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify({
+          seriesTitle: 'Thrown Into Murim', russianTitle: 'В мурим', sourceLanguage: 'ko',
+          genres: ['мурим'], styleGuide: 'Краткие живые реплики.',
+          terminology: [{ source: 'sword aura', ru: 'аура меча' }],
+          characters: [{ source: 'Yeon Sowol', ru: 'Ён Соволь', gender: 'm' }]
+        }) }, finish_reason: 'stop' }] }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      assert.match(prompt, /ПРОФИЛЬ СЕРИИ[\s\S]*аура меча/);
+      const marker = 'БЛОКИ ДЛЯ ПЕРЕВОДА (JSON):\n';
+      const start = prompt.indexOf(marker) + marker.length;
+      const end = prompt.indexOf('\n\nФормат ответа', start);
+      const payload = JSON.parse(prompt.slice(start, end));
+      const translations = payload.blocks.map(block => ({ id: block.id, ru: 'ПЕРЕВОД: ' + block.text, kind: 'speech' }));
+      return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ translations, newNames: [], newTerms: [], chapterSummary: 'ok', overallSummary: '' }) }, finish_reason: 'stop' }] }), {
+        status: 200, headers: { 'content-type': 'application/json' }
+      });
+    }
+    return new Response('{}', { status: 500 });
+  });
+  await bg.send({ type: 'mt-key-add', provider: 'groq', key: 'gsk_fake_key_for_profile_test_123' });
+  const first = await bg.send({
+    type: 'mt-profile-ensure', seriesKey: 'manga:example.org:murim', seriesTitle: 'Thrown Into Murim',
+    description: 'A Korean murim manhwa about Yeon Sowol, where cultivation and qi exist.', domain: 'example.org'
+  });
+  assert.equal(first.profile.version, 1);
+  assert.equal(first.profile.russianTitle, 'В мурим');
+  assert.ok(first.profile.terminology.some(term => term.source === 'sword aura' && term.ru === 'аура меча'));
+  assert.ok(first.profile.terminology.some(term => term.source === 'qi' && term.ru === 'ци'));
+  assert.equal(first.profile.researchSources[0].title, 'Murim');
+  assert.ok(calls.some(url => url.includes('en.wikipedia.org')), 'wiki was queried');
+  const providerCallsAfterProfile = calls.filter(url => url.includes('api.groq.com')).length;
+  const second = await bg.send({ type: 'mt-profile-ensure', seriesKey: 'manga:example.org:murim', seriesTitle: 'Thrown Into Murim' });
+  assert.equal(second.profile.russianTitle, 'В мурим');
+  assert.equal(calls.filter(url => url.includes('api.groq.com')).length, providerCallsAfterProfile, 'stored profile is reused without a new model call');
+
+  const translated = await bg.send({
+    type: 'mt-translate-batch', mode: 'manga', seriesKey: 'manga:example.org:murim', seriesTitle: 'Thrown Into Murim',
+    blocks: [{ id: '0:0', text: 'Use your sword aura.' }]
+  });
+  assert.equal(translated.items[0].ru, 'ПЕРЕВОД: Use your sword aura.');
+  const got = await bg.send({ type: 'mt-profile-get', seriesKey: 'manga:example.org:murim' });
+  assert.equal(got.profile.generatedBy, 'ai');
+});
+
 test('background: HTTP 413 from one provider falls back to the next provider', async () => {
   const bg = createSandbox();
   const calls = [];

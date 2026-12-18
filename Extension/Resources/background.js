@@ -377,7 +377,7 @@ const PROVIDERS = {
   gemini: {
     id: 'gemini', name: 'Google Gemini', prefix: 'GEMINI',
     defaultModel: 'gemini-3.8-flash',
-    models: ['gemini-3.8-flash', 'gemini-3.6-flash'],
+    models: ['gemini-3.8-flash', 'gemini-3.1-flash-lite', 'gemini-3.6-flash'],
     keyHint: 'AIza…', detect: 'AIza', needsAccount: false,
     keysUrl: 'https://aistudio.google.com/apikey'
   },
@@ -472,12 +472,22 @@ function buildRequest(route, prompt, maxTokens) {
     };
   }
   if (route.provider === 'gemini') {
+    const generationConfig = { temperature: 0.2, maxOutputTokens: maxTokens, responseMimeType: 'application/json' };
+    // Gemini 3 models think by default (MEDIUM/HIGH = slow). Translation and
+    // terminology extraction do not need deep reasoning: LOW for Flash and
+    // MINIMAL for Flash-Lite give Torii-like latency on the same API key.
+    const modelName = String(model || '');
+    if (/gemini-3/i.test(modelName)) {
+      generationConfig.thinkingConfig = { thinkingLevel: /flash-lite/i.test(modelName) ? 'MINIMAL' : 'LOW' };
+    } else if (/gemini-2\.5-flash/i.test(modelName)) {
+      generationConfig.thinkingConfig = { thinkingBudget: 0 };
+    }
     return {
       url: 'https://generativelanguage.googleapis.com/v1beta/models/' + encodeURIComponent(model) + ':generateContent',
       headers: { 'Content-Type': 'application/json', 'x-goog-api-key': route.key },
       body: {
         contents: [{ role: 'user', parts: [{ text: prompt }] }],
-        generationConfig: { temperature: 0.2, maxOutputTokens: maxTokens, responseMimeType: 'application/json' }
+        generationConfig
       }
     };
   }
@@ -748,9 +758,12 @@ const COMMON_RULES = [
 
 const MANGA_RULES = [
   'Ты переводишь блоки текста, распознанные на страницах манги/комикса. Блоки внутри одного облачка уже объединены; реплика может быть разбита на несколько строк — переводи её как одну связную фразу.',
+  'Ты — опытный редактор русскоязычных изданий манги, манхвы и маньхуа. Учитывай жанр и сеттинг произведения (мурим, уся, сянься, культивация, система, регрессия, охотники/подземелья, романтика, триллер и т. п.) и используй принятые в русских изданиях термины, а не пословные кальки с английского.',
+  'Термины жанра переводи устойчиво: cultivation — «культивация», qi — «ци», essence — «сущность» (не «эссенция» без нужды), spirit — «дух», dantian — «даньтянь», sect — «секта», clan — «клан», technique — «техника», martial arts — «боевые искусства», art (боевое искусство) — «искусство», breakthrough — «прорыв», stage/realm — «ступень»/«стадия», core — «ядро», golden core — «золотое ядро», alchemy — «алхимия», alchemical furnace — «алхимическая печь», refine — «очищать»/«совершенствовать» по смыслу, inner qi — «внутренняя ци», master — «наставник», disciple — «ученик», elder — «старейшина», patriarch — «патриарх», murim — «мурим». Если в профиле серии или памяти серии указан канонический русский вариант — используй только его.',
+  'Не переводи термины и титулы буквально, если получается неестественная калька: «gather fire» — «собирать/накапливать огонь» (а не «сбор огня»), «spark» — «искра» только когда речь действительно об искре, в переносном смысле — «проблеск», «искра», «семя» по контексту. Следи, чтобы фраза звучала как живая русская речь.',
   'Текст может быть внутри облачков и снаружи: заголовки, подписи, вывески, пояснения, мысли, звукоподражания. Для каждого блока укажи kind: "speech" — обычная речь и мысли; "caption" — повествование, пояснения, подписи автора; "title" — заголовки и крупные надписи; "label" — короткие вывески, названия, ярлыки; "sfx" — звукоподражание или звуковой эффект (бах, шух, вжух, bang, whoosh и т. п.). Если блок — звукоподражание, в ru верни исходный текст без перевода. Сомневаешься между речью и звуком — выбирай "speech".',
   'Не переводи и не транслитерируй имена собственные как обычные слова. Названия техник и навыков из памяти серии используй строго в готовом виде.',
-  'Перевод каждой реплики должен быть естественным, живым и по возможности компактным, чтобы тот же смысл помещался в облачко того же размера. Не сокращай важные детали и не пересказывай, но избегай лишних слов, повторов и канцеляризмов; для коротких реплик выбирай короткие русские формулировки.',
+  'Перевод каждой реплики должен быть естественным, живым, литературным и по возможности компактным, чтобы тот же смысл помещался в облачко того же размера. Не сокращай важные детали и не пересказывай, но избегай лишних слов, повторов, канцеляризмов и местоимений, если они не нужны; для коротких реплик выбирай короткие русские формулировки. Диалог в облачке должен читаться как живая речь персонажа, а не как подстрочник.',
   'Сохраняй форму и силу оригинала: если реплика набрана ЗАГЛАВНЫМИ, содержит растянутые звуки, многоточия, обрывы фраз или восклицания, передай это в переводе. Не добавляй пояснений от себя и не меняй смысл.'
 ];
 
@@ -774,10 +787,14 @@ const RESPONSE_SHAPE = 'Формат ответа (строго один JSON-о
   '"canonUpdates" — только явные сюжетные изменения или исправления ранее закреплённого канона; если их нет — пустой массив. ' +
   '"chapterSummary" и "overallSummary" пиши по-русски, кратко и фактологично.';
 
-function buildTranslationPrompt({ mode, seriesTitle, chapterTitle, chapterUrl, memoryText, blocks, sourceLanguage, extraRules }) {
+function buildTranslationPrompt({ mode, seriesTitle, chapterTitle, chapterUrl, memoryText, profileText, blocks, sourceLanguage, extraRules }) {
   const rules = COMMON_RULES.slice();
   if (mode === 'novel') rules.push(...NOVEL_RULES);
   else rules.push(...MANGA_RULES);
+  // profileText is the persistent series profile (genre, setting, terminology,
+  // characters) built on the first encounter of the series; it sits before the
+  // dynamic chapter memory so names/terms stay canonical.
+  void chapterUrl;
   const extra = typeof extraRules === 'string' ? extraRules.trim() : '';
   if (extra) rules.push('ДОПОЛНИТЕЛЬНЫЕ ТРЕБОВАНИЯ (обновляются удалённо; соблюдай их наравне с основными):\n' + extra);
   const payload = {
@@ -788,6 +805,7 @@ function buildTranslationPrompt({ mode, seriesTitle, chapterTitle, chapterUrl, m
     blocks: blocks.map(block => ({ id: block.id, text: block.text }))
   };
   const parts = [rules.join('\n')];
+  if (profileText) parts.push(profileText);
   if (memoryText) parts.push(memoryText);
   parts.push('БЛОКИ ДЛЯ ПЕРЕВОДА (JSON):\n' + JSON.stringify(payload));
   parts.push(RESPONSE_SHAPE);
@@ -866,6 +884,180 @@ function parseTranslationResponse(raw, blocks) {
   return { items, missing, update };
 }
 
+// ---------------------------------------------------------------------------
+// Persistent series profile: created once per series from page metadata, a
+// Wikipedia lookup and the model's genre knowledge; reused in every chapter.
+
+const CORE_GENRE_TERMS = [
+  { source: 'cultivation', ru: 'культивация', note: 'совершенствование силы' },
+  { source: 'cultivator', ru: 'культиватор', note: 'практик культивации' },
+  { source: 'qi', ru: 'ци', note: 'жизненная энергия' },
+  { source: 'true qi', ru: 'истинная ци', note: '' },
+  { source: 'spiritual qi', ru: 'духовная ци', note: '' },
+  { source: 'turbid qi', ru: 'мутная ци', note: '' },
+  { source: 'inner qi', ru: 'внутренняя ци', note: '' },
+  { source: 'essence', ru: 'сущность', note: 'цзин, жизненная сила' },
+  { source: 'spirit', ru: 'дух', note: 'шэнь' },
+  { source: 'dantian', ru: 'даньтянь', note: '' },
+  { source: 'meridians', ru: 'меридианы', note: '' },
+  { source: 'martial arts', ru: 'боевые искусства', note: '' },
+  { source: 'murim', ru: 'мурим', note: 'мир боевых искусств' },
+  { source: 'sect', ru: 'секта', note: '' },
+  { source: 'clan', ru: 'клан', note: '' },
+  { source: 'master', ru: 'наставник', note: 'учитель' },
+  { source: 'disciple', ru: 'ученик', note: '' },
+  { source: 'elder', ru: 'старейшина', note: '' },
+  { source: 'patriarch', ru: 'патриарх', note: '' },
+  { source: 'technique', ru: 'техника', note: '' },
+  { source: 'martial art', ru: 'боевое искусство', note: 'школа/стиль' },
+  { source: 'stage', ru: 'ступень', note: 'ступень культивации' },
+  { source: 'realm', ru: 'стадия', note: 'уровень развития' },
+  { source: 'breakthrough', ru: 'прорыв', note: '' },
+  { source: 'core', ru: 'ядро', note: '' },
+  { source: 'golden core', ru: 'золотое ядро', note: '' },
+  { source: 'alchemy', ru: 'алхимия', note: '' },
+  { source: 'alchemical furnace', ru: 'алхимическая печь', note: '' },
+  { source: 'refine', ru: 'очищать / совершенствовать', note: 'по контексту' },
+  { source: 'spark', ru: 'искра', note: 'только прямое значение; переносно — проблеск, семя' }
+];
+
+function guessProfileGenres(info, researchText = '') {
+  const text = [info && info.seriesTitle, info && info.description, info && info.heading, researchText]
+    .filter(Boolean).join(' ').toLowerCase();
+  const genres = [];
+  const has = re => re.test(text);
+  if (has(/murim|мурим/)) genres.push('мурим');
+  if (has(/cultivat|qi\b|dantian|immortal|dao\b|alchem|furnace|sect\b|xiuxian|xianxia|wuxia|сянься|уся|культив/)) genres.push('культивация / боевое фэнтези');
+  if (has(/\bmanhwa\b|манхва|korean|коре/)) genres.push('манхва');
+  if (has(/\bmanhua\b|маньхуа|chinese|китай/)) genres.push('маньхуа');
+  if (has(/\bmanga\b|манга|japanese|япон/)) genres.push('манга');
+  if (has(/\bsystem\b|status window|система|окно статуса/)) genres.push('система');
+  if (has(/\bregress|регресс|reincarnat|перерожд|transmigrat|попадан/)) genres.push('регрессия / перерождение');
+  if (has(/\bhunter\b|\bgate\b|dungeon|охотник|подземел/)) genres.push('охотники / подземелья');
+  return [...new Set(genres)];
+}
+
+function cleanText(value, max) {
+  return typeof value === 'string' ? value.replace(/\s+/g, ' ').trim().slice(0, max) : '';
+}
+
+function cleanTermList(value, maxItems, sourceMax, ruMax, noteMax) {
+  const out = [];
+  const seen = new Set();
+  if (!Array.isArray(value)) return out;
+  for (const item of value) {
+    if (!item || typeof item !== 'object') continue;
+    const source = cleanText(item.source, sourceMax);
+    const ru = cleanText(item.ru, ruMax);
+    if (!source || !ru || seen.has(source.toLowerCase())) continue;
+    seen.add(source.toLowerCase());
+    out.push({ source, ru, note: cleanText(item.note, noteMax) });
+    if (out.length >= maxItems) break;
+  }
+  return out;
+}
+
+function buildSeriesProfilePrompt(info, wikiText = '') {
+  const title = cleanText(info && info.seriesTitle, 180) || cleanText(info && info.ogTitle, 180) || 'Без названия';
+  const description = cleanText(info && info.description, 1600);
+  const heading = cleanText(info && info.heading, 300);
+  const wiki = cleanText(wikiText, 3000);
+  return [
+    'Ты — профессиональный редактор русскоязычных изданий манги, манхвы, маньхуа и веб-новелл. Составь постоянный профиль серии, который потом будет использоваться как канон при переводе всех глав на русский язык.',
+    'Опирайся на название, описание страницы и найденный текст Википедии. Если произведение тебе известно, используй точные сведения (оригинальное название, жанр, имена героев, принятые термины, ступени культивации, техники, организации). Если не знаешь точных деталей — не выдумывай редкие факты, а опиши жанр и сеттинг по описанию и общепринятым правилам жанра.',
+    'Особое внимание удели терминологии: для мурим/уся/сянься/культивации используй принятые в русских изданиях варианты (культивация, ци, сущность, дух, даньтянь, ступень, прорыв, техника, искусство, секта, клан, наставник, ученик, старейшина, патриарх, мурим, боевые искусства, внутренняя ци, алхимия, алхимическая печь, ядро, золотое ядро). Не включай пословные кальки вроде «сбор огня» или «эссенция», если есть естественный вариант.',
+    'В styleGuide опиши, как переводить эту серию: тон, краткость и естественность реплик в облачках, обращения, имена, как передавать термины и титулы.',
+    'Верни только валидный JSON-объект без markdown и комментариев по схеме:\n' +
+    '{"seriesTitle":"...","russianTitle":"...","originalTitle":"...","aliases":["..."],"sourceLanguage":"ko|en|zh|ja|unknown","genres":["..."],"setting":"1-2 предложения","synopsis":"2-3 предложения без спойлеров","protagonists":["..."],"styleGuide":"2-5 предложений","terminology":[{"source":"английский термин как в сканах","ru":"канонический русский вариант","note":"кратко"}],"characters":[{"source":"имя в сканах","ru":"русский вариант","gender":"m|f|n|unknown","note":"кто это"}],"translationNotes":"..."}\n' +
+    'В terminology дай 15–35 действительно важных для этой серии терминов (жанр, ранги/ступени, техники, организации, титулы, энергия, артефакты). В characters — известных персонажей с полом; если пол неизвестен, "unknown". Все поля, кроме source-терминов и имён, пиши по-русски.',
+    '--- ДАННЫЕ СТРАНИЦЫ ---\n' +
+    'Название: ' + title + '\n' +
+    (heading ? 'Заголовки страницы: ' + heading + '\n' : '') +
+    (info && info.domain ? 'Сайт: ' + info.domain + '\n' : '') +
+    (description ? 'Описание: ' + description + '\n' : 'Описание на странице не найдено.\n') +
+    '--- ТЕКСТ ВИКИПЕДИИ ---\n' + (wiki || 'Статья в Википедии не найдена.') 
+  ].join('\n\n');
+}
+
+function sanitizeSeriesProfile(raw, info = {}, research = {}) {
+  const source = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  const researchText = cleanText(research.text, 4000);
+  const guessed = guessProfileGenres(info, researchText);
+  const genres = [...new Set([
+    ...guessed,
+    ...(Array.isArray(source.genres) ? source.genres.map(item => cleanText(item, 60)).filter(Boolean) : [])
+  ])].slice(0, 8);
+  const textAll = [info.seriesTitle, info.description, researchText, genres.join(' ')].filter(Boolean).join(' ').toLowerCase();
+  const coreNeeded = /культив|мурим|сянься|уся|cultivat|murim|qi\b|dantian|sect\b|alchem|furnace/.test(textAll);
+  const llmTerms = cleanTermList(source.terminology, 40, 90, 140, 140);
+  const baseTerms = coreNeeded ? CORE_GENRE_TERMS : [];
+  const used = new Set(baseTerms.map(term => term.source.toLowerCase()));
+  const terminology = [...baseTerms];
+  for (const term of llmTerms) {
+    if (used.has(term.source.toLowerCase())) continue;
+    used.add(term.source.toLowerCase());
+    terminology.push(term);
+    if (terminology.length >= 44) break;
+  }
+  const characters = Array.isArray(source.characters) ? source.characters.map(item => {
+    if (!item || typeof item !== 'object') return null;
+    const name = cleanText(item.source, 90), ru = cleanText(item.ru, 90);
+    if (!name || !ru) return null;
+    const gender = ['m', 'f', 'n', 'unknown'].includes(item.gender) ? item.gender : 'unknown';
+    return { source: name, ru, gender, note: cleanText(item.note, 120) };
+  }).filter(Boolean).slice(0, 30) : [];
+  const defaultStyle = 'Переводить живым литературным русским языком, как в официальных русских изданиях манги/манхвы/маньхуа. Реплики в облачках — короткие, естественные, без кальки и канцеляризмов; имена и термины — строго по профилю. Не добавлять пояснений от себя, не пересказывать, сохранять эмоции, тон и силу оригинала.';
+  const sources = Array.isArray(research.sources) ? research.sources.slice(0, 4).map(item => ({
+    title: cleanText(item && item.title, 160),
+    url: cleanText(item && item.url, 300)
+  })).filter(item => item.title || item.url) : [];
+  return {
+    version: 1,
+    seriesTitle: cleanText(source.seriesTitle, 180) || cleanText(info.seriesTitle, 180) || 'Без названия',
+    russianTitle: cleanText(source.russianTitle, 180),
+    originalTitle: cleanText(source.originalTitle, 180),
+    aliases: Array.isArray(source.aliases) ? source.aliases.map(item => cleanText(item, 120)).filter(Boolean).slice(0, 8) : [],
+    sourceLanguage: cleanText(source.sourceLanguage, 20) || 'unknown',
+    genres,
+    setting: cleanText(source.setting, 500),
+    synopsis: cleanText(source.synopsis, 700) || cleanText(info.description, 600),
+    protagonists: Array.isArray(source.protagonists) ? source.protagonists.map(item => cleanText(item, 80)).filter(Boolean).slice(0, 10) : [],
+    styleGuide: cleanText(source.styleGuide, 700) || defaultStyle,
+    terminology,
+    characters,
+    translationNotes: cleanText(source.translationNotes, 700),
+    researchSources: sources,
+    generatedBy: raw ? 'ai' : 'basic',
+    createdAt: Date.now()
+  };
+}
+
+function profileForPrompt(profile) {
+  if (!profile || typeof profile !== 'object') return '';
+  const lines = ['ПРОФИЛЬ СЕРИИ (постоянные сведения о произведении; соблюдай имена, термины и стиль):'];
+  const titleParts = [];
+  if (profile.seriesTitle) titleParts.push('основное название: ' + profile.seriesTitle);
+  if (profile.russianTitle) titleParts.push('русское название: ' + profile.russianTitle);
+  if (profile.originalTitle) titleParts.push('оригинальное название: ' + profile.originalTitle);
+  if (profile.sourceLanguage && profile.sourceLanguage !== 'unknown') titleParts.push('язык оригинала: ' + profile.sourceLanguage);
+  if (titleParts.length) lines.push('- ' + titleParts.join('; '));
+  if (Array.isArray(profile.genres) && profile.genres.length) lines.push('- Жанр/сеттинг: ' + profile.genres.join(', '));
+  if (profile.setting) lines.push('- Сеттинг: ' + profile.setting);
+  if (profile.synopsis) lines.push('- Сюжет (без спойлеров): ' + profile.synopsis);
+  if (profile.styleGuide) lines.push('- Стиль перевода: ' + profile.styleGuide);
+  if (profile.translationNotes) lines.push('- Заметки: ' + profile.translationNotes);
+  if (Array.isArray(profile.terminology) && profile.terminology.length) {
+    lines.push('- Канон терминов: ' + profile.terminology.slice(0, 44)
+      .map(term => term.source + ' → ' + term.ru + (term.note ? ' (' + term.note + ')' : '')).join('; '));
+  }
+  if (Array.isArray(profile.characters) && profile.characters.length) {
+    const g = { m: 'муж.', f: 'жен.', n: 'ср.', unknown: 'пол неизвестен' };
+    lines.push('- Персонажи: ' + profile.characters.slice(0, 30)
+      .map(ch => ch.source + ' → ' + ch.ru + (ch.gender ? ' [' + (g[ch.gender] || ch.gender) + ']' : '') + (ch.note ? ' — ' + ch.note : '')).join('; '));
+  }
+  return lines.join('\n').slice(0, 7000);
+}
+
 
 // ---- background/main.mjs ----
 // Background service worker: owns the native bridge (Vision OCR + Keychain),
@@ -876,6 +1068,8 @@ const NATIVE_APP = 'application.id';
 const STORE_KEYS = 'mt-keys';
 const STORE_SETTINGS = 'mt-settings';
 const STORE_MEMORY_PREFIX = 'mt-memory:';
+const STORE_PROFILE_PREFIX = 'mt-profile:';
+const pendingProfiles = new Map();
 const DEFAULT_SETTINGS = { sourceLanguage: 'auto', sfx: false };
 
 const keySecretCache = new Map();
@@ -1170,6 +1364,22 @@ async function handleTranslateBatch(msg) {
   const finalUpdate = { chapterSummary: '', overallSummary: '', styleNotes: '' };
   let usedRoute = '';
 
+  // Persistent series profile (genre, setting, canonical terms/characters). It
+  // is built once on the first encounter and reused for every later chapter.
+  let profile = null;
+  try {
+    const profileKey = STORE_PROFILE_PREFIX + seriesKey;
+    const profileData = await browser.storage.local.get(profileKey);
+    profile = profileData[profileKey] || null;
+    if (!profile && pendingProfiles.has(seriesKey)) {
+      profile = await Promise.race([
+        pendingProfiles.get(seriesKey).catch(() => null),
+        sleep(1800).then(() => null)
+      ]);
+    }
+  } catch { /* translation still works without a profile */ }
+  const profileText = profile ? profileForPrompt(profile) : '';
+
   const remote = await loadStoredRemoteConfig();
   void refreshRemoteConfig().catch(() => {});
 
@@ -1181,6 +1391,7 @@ async function handleTranslateBatch(msg) {
       chapterTitle: chapter.title,
       chapterUrl: chapter.url,
       memoryText,
+      profileText,
       blocks: chunk,
       sourceLanguage,
       extraRules: remote.prompt.extraRules
@@ -1243,6 +1454,102 @@ async function handleTranslateBatch(msg) {
     memory: memoryStats(memory),
     chapterSummary: finalUpdate.chapterSummary || ''
   };
+}
+
+// ---------------------------------------------------------------------------
+// Series profile (created once per series, includes Wikipedia research)
+
+function cleanProfileSeriesKey(value) {
+  return typeof value === 'string' ? value.trim().slice(0, 200) : '';
+}
+
+async function fetchWithTimeout(url, timeoutMs, options = {}) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { credentials: 'omit', signal: controller.signal, ...options });
+  } finally { clearTimeout(timer); }
+}
+
+async function wikiResearch(seriesTitle) {
+  const query = String(seriesTitle || '').replace(/\s*[-–—:|].*$/, '').replace(/\b(chapter|ch\.?|episode|vol\.?)\b.*$/i, '').trim().slice(0, 120);
+  if (!query) return { text: '', sources: [] };
+  try {
+    const searchUrl = 'https://en.wikipedia.org/w/api.php?action=query&list=search&srlimit=2&format=json&srsearch=' + encodeURIComponent(query);
+    const res = await fetchWithTimeout(searchUrl, 4500, { headers: { Accept: 'application/json' } });
+    if (!res.ok) return { text: '', sources: [] };
+    const data = await res.json();
+    const hits = Array.isArray(data && data.query && data.query.search) ? data.query.search : [];
+    if (!hits.length) return { text: '', sources: [] };
+    const title = String(hits[0].title || '').slice(0, 160);
+    if (!title) return { text: '', sources: [] };
+    const summaryUrl = 'https://en.wikipedia.org/api/rest_v1/page/summary/' + encodeURIComponent(title.replace(/ /g, '_'));
+    let extract = '';
+    try {
+      const summaryRes = await fetchWithTimeout(summaryUrl, 4500, { headers: { Accept: 'application/json' } });
+      if (summaryRes.ok) {
+        const summary = await summaryRes.json();
+        extract = typeof summary.extract === 'string' ? summary.extract : '';
+      }
+    } catch { /* search snippet is still useful */ }
+    if (!extract) {
+      const snippet = hits.map(hit => String(hit.snippet || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim()).join(' ');
+      extract = snippet;
+    }
+    return {
+      text: [title, extract].filter(Boolean).join(': ').slice(0, 3000),
+      sources: [{ title, url: 'https://en.wikipedia.org/wiki/' + encodeURIComponent(title.replace(/ /g, '_')) }]
+    };
+  } catch { return { text: '', sources: [] }; }
+}
+
+function ensureSeriesProfile(seriesKey, info) {
+  const key = cleanProfileSeriesKey(seriesKey);
+  if (!key) return Promise.reject(Object.assign(new Error('Не указан ключ серии для профиля.'), { status: 400 }));
+  if (pendingProfiles.has(key)) return pendingProfiles.get(key);
+  const storageKey = STORE_PROFILE_PREFIX + key;
+  const job = (async () => {
+    const stored = await browser.storage.local.get(storageKey).catch(() => ({}));
+    if (stored && stored[storageKey] && stored[storageKey].version === 1) return stored[storageKey];
+    const seriesTitle = typeof info.seriesTitle === 'string' ? info.seriesTitle.trim().slice(0, 180) : '';
+    const profileInfo = {
+      seriesKey: key,
+      seriesTitle,
+      description: typeof info.description === 'string' ? info.description.trim().slice(0, 1600) : '',
+      heading: typeof info.heading === 'string' ? info.heading.trim().slice(0, 300) : '',
+      ogTitle: typeof info.ogTitle === 'string' ? info.ogTitle.trim().slice(0, 180) : '',
+      domain: typeof info.domain === 'string' ? info.domain.trim().slice(0, 120) : '',
+      url: typeof info.url === 'string' ? info.url.trim().slice(0, 400) : ''
+    };
+    let research = { text: '', sources: [] };
+    try { research = await wikiResearch(seriesTitle || profileInfo.ogTitle); } catch { /* ignore */ }
+    let rawProfile = null;
+    try {
+      const prompt = buildSeriesProfilePrompt(profileInfo, research.text);
+      const response = await callModelWithFallback(prompt, 3000);
+      rawProfile = extractJsonObject(response.text);
+    } catch { /* deterministic genre profile below */ }
+    const profile = sanitizeSeriesProfile(rawProfile, profileInfo, research);
+    await browser.storage.local.set({ [storageKey]: profile }).catch(() => {});
+    return profile;
+  })();
+  const tracked = job.finally(() => pendingProfiles.delete(key));
+  pendingProfiles.set(key, tracked);
+  return tracked;
+}
+
+async function handleProfileEnsure(msg) {
+  const key = cleanProfileSeriesKey(msg.seriesKey);
+  if (!key) throw Object.assign(new Error('Не указан ключ серии для профиля.'), { status: 400 });
+  const profile = await ensureSeriesProfile(key, msg);
+  return { profile };
+}
+
+async function handleProfileGet(msg) {
+  const key = cleanProfileSeriesKey(msg.seriesKey);
+  if (!key) return { profile: null };
+  const data = await browser.storage.local.get(STORE_PROFILE_PREFIX + key).catch(() => ({}));
+  return { profile: data[STORE_PROFILE_PREFIX + key] || null };
 }
 
 // ---------------------------------------------------------------------------
@@ -1626,6 +1933,8 @@ async function handleMessage(message) {
     case 'mt-key-test': return handleKeyTest(message);
     case 'mt-keys-import': return handleKeysImport(message);
     case 'mt-log-upload': return handleLogUpload(message);
+    case 'mt-profile-ensure': return handleProfileEnsure(message);
+    case 'mt-profile-get': return handleProfileGet(message);
     case 'mt-memory-list': return handleMemoryList();
     case 'mt-memory-get': return handleMemoryGet(message);
     case 'mt-memory-delete': return handleMemoryDelete(message);

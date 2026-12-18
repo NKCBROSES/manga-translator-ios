@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { stableId, normKey, comicSeriesTitle, seriesKeyFor, extractJsonObject, truncate } from '../src/shared/util.mjs';
 import { buildRequest, parseAnswer, callProvider, detectProvider, routeFor, PROVIDER_ORDER } from '../src/shared/providers.mjs';
 import { emptyMemory, normalizeMemory, mergeMemory, memoryForPrompt, mergeEntries } from '../src/shared/memory.mjs';
-import { buildTranslationPrompt, planChunks, splitChunk, parseTranslationResponse } from '../src/shared/translation.mjs';
+import { buildTranslationPrompt, planChunks, splitChunk, parseTranslationResponse, buildSeriesProfilePrompt, sanitizeSeriesProfile, profileForPrompt } from '../src/shared/translation.mjs';
 import { sanitizeRemoteConfig, DEFAULT_REMOTE_CONFIG } from '../src/shared/remote-config.mjs';
 
 test('remote config is sanitized, clamped and merged onto defaults', () => {
@@ -85,6 +85,9 @@ test('provider detection and request shapes', () => {
   assert.match(gemini.url, /models\/gemini-3\.8-flash:generateContent$/);
   assert.equal(gemini.headers['x-goog-api-key'], 'AIzaK');
   assert.equal(gemini.body.generationConfig.responseMimeType, 'application/json');
+  assert.deepEqual(gemini.body.generationConfig.thinkingConfig, { thinkingLevel: 'LOW' });
+  const geminiLite = buildRequest(routeFor('gemini', 'AIzaK', '', 'gemini-3.1-flash-lite'), 'PROMPT', 800);
+  assert.deepEqual(geminiLite.body.generationConfig.thinkingConfig, { thinkingLevel: 'MINIMAL' });
 
   assert.throws(() => buildRequest(routeFor('openrouter', 'k', '', 'vendor/paid-model'), 'P', 100), /:free/);
   const openrouter = buildRequest(routeFor('openrouter', 'k'), 'PROMPT', 500);
@@ -267,6 +270,49 @@ test('prompt construction, chunking and response validation', () => {
   assert.equal(partial.missing[0].id, '0:1');
   assert.throws(() => parseTranslationResponse('{"translations":[]}', blocks), /нет переводов/);
   assert.throws(() => parseTranslationResponse('not json', blocks));
+});
+
+test('series profile: genre glossary, wiki grounding and prompt injection', () => {
+  const info = {
+    seriesTitle: 'Thrown Into Murim With an Instant-Kill Skill',
+    description: 'Yeon Sowol, a Korean high school senior, is thrown into a murim world where cultivation and qi exist.',
+    heading: 'Chapter 6', domain: 'mangaread.org'
+  };
+  const profilePrompt = buildSeriesProfilePrompt(info, 'Korean murim manhwa about Yeon Sowol.');
+  assert.match(profilePrompt, /Профиль серии|постоянный профиль/);
+  assert.match(profilePrompt, /мурим|культивац/);
+  assert.match(profilePrompt, /Википед/);
+
+  const profile = sanitizeSeriesProfile({
+    seriesTitle: info.seriesTitle, russianTitle: 'В мурим с навыком мгновенного убийства',
+    sourceLanguage: 'ko', genres: ['мурим', 'боевое фэнтези'], setting: 'Мир боевых искусств',
+    synopsis: 'Школьник попадает в мир мурим.', styleGuide: 'Краткие живые реплики.',
+    terminology: [{ source: 'sword aura', ru: 'аура меча', note: 'энергия клинка' }],
+    characters: [{ source: 'Yeon Sowol', ru: 'Ён Соволь', gender: 'm', note: 'главный герой' }]
+  }, info, { text: 'Korean murim manhwa.', sources: [{ title: 'Murim', url: 'https://en.wikipedia.org/wiki/Murim' }] });
+  assert.equal(profile.generatedBy, 'ai');
+  assert.ok(profile.terminology.some(term => term.source === 'sword aura' && term.ru === 'аура меча'));
+  assert.ok(profile.terminology.some(term => term.source === 'cultivation' && term.ru === 'культивация'));
+  assert.ok(profile.terminology.some(term => term.source === 'qi' && term.ru === 'ци'));
+  assert.equal(profile.researchSources[0].url, 'https://en.wikipedia.org/wiki/Murim');
+  assert.equal(profile.characters[0].ru, 'Ён Соволь');
+  const promptText = profileForPrompt(profile);
+  assert.match(promptText, /ПРОФИЛЬ СЕРИИ/);
+  assert.match(promptText, /аура меча/);
+  assert.match(promptText, /Ён Соволь \[муж\.\]/);
+  const translation = buildTranslationPrompt({
+    mode: 'manga', seriesTitle: info.seriesTitle, blocks: [{ id: '0:0', text: 'Use your sword aura.' }],
+    profileText: promptText
+  });
+  assert.match(translation.prompt, /ПРОФИЛЬ СЕРИИ[\s\S]*аура меча[\s\S]*БЛОКИ ДЛЯ ПЕРЕВОДА/);
+  assert.match(translation.prompt, /gather fire.*собирать|«сбор огня»/);
+
+  // Without an AI answer a deterministic basic profile still seeds the genre
+  // glossary so the very first chapter gets cultivation/murim terms.
+  const basic = sanitizeSeriesProfile(null, info, { text: '' });
+  assert.equal(basic.generatedBy, 'basic');
+  assert.ok(basic.terminology.some(term => term.source === 'qi' && term.ru === 'ци'));
+  assert.equal(basic.synopsis, info.description);
 });
 
 test('end-to-end text round trip through a fake provider transport', async () => {

@@ -56,6 +56,7 @@ let content = bundle([
   'content/bubbles.mjs',
   'content/detect.mjs',
   'content/pages.mjs',
+  'content/patches.mjs',
   'content/render.mjs',
   'content/markup.mjs',
   'content/main.mjs'

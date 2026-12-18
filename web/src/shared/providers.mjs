@@ -12,7 +12,7 @@ export const PROVIDERS = {
   gemini: {
     id: 'gemini', name: 'Google Gemini', prefix: 'GEMINI',
     defaultModel: 'gemini-3.8-flash',
-    models: ['gemini-3.8-flash', 'gemini-3.6-flash'],
+    models: ['gemini-3.8-flash', 'gemini-3.1-flash-lite', 'gemini-3.6-flash'],
     keyHint: 'AIza…', detect: 'AIza', needsAccount: false,
     keysUrl: 'https://aistudio.google.com/apikey'
   },
@@ -107,12 +107,22 @@ export function buildRequest(route, prompt, maxTokens) {
     };
   }
   if (route.provider === 'gemini') {
+    const generationConfig = { temperature: 0.2, maxOutputTokens: maxTokens, responseMimeType: 'application/json' };
+    // Gemini 3 models think by default (MEDIUM/HIGH = slow). Translation and
+    // terminology extraction do not need deep reasoning: LOW for Flash and
+    // MINIMAL for Flash-Lite give Torii-like latency on the same API key.
+    const modelName = String(model || '');
+    if (/gemini-3/i.test(modelName)) {
+      generationConfig.thinkingConfig = { thinkingLevel: /flash-lite/i.test(modelName) ? 'MINIMAL' : 'LOW' };
+    } else if (/gemini-2\.5-flash/i.test(modelName)) {
+      generationConfig.thinkingConfig = { thinkingBudget: 0 };
+    }
     return {
       url: 'https://generativelanguage.googleapis.com/v1beta/models/' + encodeURIComponent(model) + ':generateContent',
       headers: { 'Content-Type': 'application/json', 'x-goog-api-key': route.key },
       body: {
         contents: [{ role: 'user', parts: [{ text: prompt }] }],
-        generationConfig: { temperature: 0.2, maxOutputTokens: maxTokens, responseMimeType: 'application/json' }
+        generationConfig
       }
     };
   }

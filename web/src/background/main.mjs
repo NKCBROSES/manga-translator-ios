@@ -6,6 +6,8 @@ const NATIVE_APP = 'application.id';
 const STORE_KEYS = 'mt-keys';
 const STORE_SETTINGS = 'mt-settings';
 const STORE_MEMORY_PREFIX = 'mt-memory:';
+const STORE_PROFILE_PREFIX = 'mt-profile:';
+const pendingProfiles = new Map();
 const DEFAULT_SETTINGS = { sourceLanguage: 'auto', sfx: false };
 
 const keySecretCache = new Map();
@@ -300,6 +302,22 @@ async function handleTranslateBatch(msg) {
   const finalUpdate = { chapterSummary: '', overallSummary: '', styleNotes: '' };
   let usedRoute = '';
 
+  // Persistent series profile (genre, setting, canonical terms/characters). It
+  // is built once on the first encounter and reused for every later chapter.
+  let profile = null;
+  try {
+    const profileKey = STORE_PROFILE_PREFIX + seriesKey;
+    const profileData = await browser.storage.local.get(profileKey);
+    profile = profileData[profileKey] || null;
+    if (!profile && pendingProfiles.has(seriesKey)) {
+      profile = await Promise.race([
+        pendingProfiles.get(seriesKey).catch(() => null),
+        sleep(1800).then(() => null)
+      ]);
+    }
+  } catch { /* translation still works without a profile */ }
+  const profileText = profile ? profileForPrompt(profile) : '';
+
   const remote = await loadStoredRemoteConfig();
   void refreshRemoteConfig().catch(() => {});
 
@@ -311,6 +329,7 @@ async function handleTranslateBatch(msg) {
       chapterTitle: chapter.title,
       chapterUrl: chapter.url,
       memoryText,
+      profileText,
       blocks: chunk,
       sourceLanguage,
       extraRules: remote.prompt.extraRules
@@ -373,6 +392,102 @@ async function handleTranslateBatch(msg) {
     memory: memoryStats(memory),
     chapterSummary: finalUpdate.chapterSummary || ''
   };
+}
+
+// ---------------------------------------------------------------------------
+// Series profile (created once per series, includes Wikipedia research)
+
+function cleanProfileSeriesKey(value) {
+  return typeof value === 'string' ? value.trim().slice(0, 200) : '';
+}
+
+async function fetchWithTimeout(url, timeoutMs, options = {}) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { credentials: 'omit', signal: controller.signal, ...options });
+  } finally { clearTimeout(timer); }
+}
+
+async function wikiResearch(seriesTitle) {
+  const query = String(seriesTitle || '').replace(/\s*[-–—:|].*$/, '').replace(/\b(chapter|ch\.?|episode|vol\.?)\b.*$/i, '').trim().slice(0, 120);
+  if (!query) return { text: '', sources: [] };
+  try {
+    const searchUrl = 'https://en.wikipedia.org/w/api.php?action=query&list=search&srlimit=2&format=json&srsearch=' + encodeURIComponent(query);
+    const res = await fetchWithTimeout(searchUrl, 4500, { headers: { Accept: 'application/json' } });
+    if (!res.ok) return { text: '', sources: [] };
+    const data = await res.json();
+    const hits = Array.isArray(data && data.query && data.query.search) ? data.query.search : [];
+    if (!hits.length) return { text: '', sources: [] };
+    const title = String(hits[0].title || '').slice(0, 160);
+    if (!title) return { text: '', sources: [] };
+    const summaryUrl = 'https://en.wikipedia.org/api/rest_v1/page/summary/' + encodeURIComponent(title.replace(/ /g, '_'));
+    let extract = '';
+    try {
+      const summaryRes = await fetchWithTimeout(summaryUrl, 4500, { headers: { Accept: 'application/json' } });
+      if (summaryRes.ok) {
+        const summary = await summaryRes.json();
+        extract = typeof summary.extract === 'string' ? summary.extract : '';
+      }
+    } catch { /* search snippet is still useful */ }
+    if (!extract) {
+      const snippet = hits.map(hit => String(hit.snippet || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim()).join(' ');
+      extract = snippet;
+    }
+    return {
+      text: [title, extract].filter(Boolean).join(': ').slice(0, 3000),
+      sources: [{ title, url: 'https://en.wikipedia.org/wiki/' + encodeURIComponent(title.replace(/ /g, '_')) }]
+    };
+  } catch { return { text: '', sources: [] }; }
+}
+
+function ensureSeriesProfile(seriesKey, info) {
+  const key = cleanProfileSeriesKey(seriesKey);
+  if (!key) return Promise.reject(Object.assign(new Error('Не указан ключ серии для профиля.'), { status: 400 }));
+  if (pendingProfiles.has(key)) return pendingProfiles.get(key);
+  const storageKey = STORE_PROFILE_PREFIX + key;
+  const job = (async () => {
+    const stored = await browser.storage.local.get(storageKey).catch(() => ({}));
+    if (stored && stored[storageKey] && stored[storageKey].version === 1) return stored[storageKey];
+    const seriesTitle = typeof info.seriesTitle === 'string' ? info.seriesTitle.trim().slice(0, 180) : '';
+    const profileInfo = {
+      seriesKey: key,
+      seriesTitle,
+      description: typeof info.description === 'string' ? info.description.trim().slice(0, 1600) : '',
+      heading: typeof info.heading === 'string' ? info.heading.trim().slice(0, 300) : '',
+      ogTitle: typeof info.ogTitle === 'string' ? info.ogTitle.trim().slice(0, 180) : '',
+      domain: typeof info.domain === 'string' ? info.domain.trim().slice(0, 120) : '',
+      url: typeof info.url === 'string' ? info.url.trim().slice(0, 400) : ''
+    };
+    let research = { text: '', sources: [] };
+    try { research = await wikiResearch(seriesTitle || profileInfo.ogTitle); } catch { /* ignore */ }
+    let rawProfile = null;
+    try {
+      const prompt = buildSeriesProfilePrompt(profileInfo, research.text);
+      const response = await callModelWithFallback(prompt, 3000);
+      rawProfile = extractJsonObject(response.text);
+    } catch { /* deterministic genre profile below */ }
+    const profile = sanitizeSeriesProfile(rawProfile, profileInfo, research);
+    await browser.storage.local.set({ [storageKey]: profile }).catch(() => {});
+    return profile;
+  })();
+  const tracked = job.finally(() => pendingProfiles.delete(key));
+  pendingProfiles.set(key, tracked);
+  return tracked;
+}
+
+async function handleProfileEnsure(msg) {
+  const key = cleanProfileSeriesKey(msg.seriesKey);
+  if (!key) throw Object.assign(new Error('Не указан ключ серии для профиля.'), { status: 400 });
+  const profile = await ensureSeriesProfile(key, msg);
+  return { profile };
+}
+
+async function handleProfileGet(msg) {
+  const key = cleanProfileSeriesKey(msg.seriesKey);
+  if (!key) return { profile: null };
+  const data = await browser.storage.local.get(STORE_PROFILE_PREFIX + key).catch(() => ({}));
+  return { profile: data[STORE_PROFILE_PREFIX + key] || null };
 }
 
 // ---------------------------------------------------------------------------
@@ -756,6 +871,8 @@ async function handleMessage(message) {
     case 'mt-key-test': return handleKeyTest(message);
     case 'mt-keys-import': return handleKeysImport(message);
     case 'mt-log-upload': return handleLogUpload(message);
+    case 'mt-profile-ensure': return handleProfileEnsure(message);
+    case 'mt-profile-get': return handleProfileGet(message);
     case 'mt-memory-list': return handleMemoryList();
     case 'mt-memory-get': return handleMemoryGet(message);
     case 'mt-memory-delete': return handleMemoryDelete(message);

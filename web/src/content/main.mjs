@@ -26,6 +26,7 @@ let noteTimer = 0;
 let tapCount = 0;
 let tapTimer = 0;
 let detectTimer = 0;
+let profileRequestedKey = '';
 
 function ui(id) {
   return shadow ? shadow.getElementById(id) : null;
@@ -263,6 +264,38 @@ function bindButton() {
 // ---------------------------------------------------------------------------
 // Page translation: manga
 
+/** Asks the background worker to build the persistent series profile once. */
+function requestSeriesProfile(seriesKeyOverride, seriesTitleOverride, chapterTitleOverride) {
+  const mode = pageMode === 'novel' ? 'novel' : pageMode === 'manga' ? 'manga' : '';
+  if (!mode) return;
+  const seriesKey = seriesKeyOverride || seriesKeyFor({ domain: DOMAIN, pathname: location.pathname, title: document.title, mode });
+  if (!seriesKey || profileRequestedKey === seriesKey) return;
+  profileRequestedKey = seriesKey;
+  const metaContent = selectors => {
+    for (const selector of selectors) {
+      const el = document.querySelector(selector);
+      const value = el && (el.content || el.textContent || '');
+      if (value && String(value).trim()) return String(value).trim().slice(0, 1600);
+    }
+    return '';
+  };
+  const description = metaContent(['meta[name="description"]', 'meta[property="og:description"]', 'meta[name="twitter:description"]']);
+  const ogTitle = metaContent(['meta[property="og:title"]', 'meta[name="twitter:title"]']) || document.title || '';
+  const heading = [...document.querySelectorAll('h1,h2')].slice(0, 4)
+    .map(el => String(el.textContent || '').trim()).filter(Boolean).join(' | ').slice(0, 300);
+  traceDiag('Профиль серии: запрашиваю');
+  sendMessage({
+    type: 'mt-profile-ensure', seriesKey,
+    seriesTitle: seriesTitleOverride || comicSeriesTitle(document.title) || document.title || DOMAIN,
+    chapterTitle: chapterTitleOverride || String(document.title || '').trim().slice(0, 180),
+    description, heading, ogTitle, domain: DOMAIN, url: location.href
+  }, 35_000).then(() => traceDiag('Профиль серии: готов'))
+    .catch(error => {
+      profileRequestedKey = '';
+      traceDiag('Профиль серии: ошибка · ' + ((error && error.message) || error));
+    });
+}
+
 function addUnplaced(item, pageNumber) {
   const ru = String(item.ru || '').trim();
   const source = String(item.text || '');
@@ -325,11 +358,13 @@ async function translateManga(job, options = {}) {
   const seriesKey = seriesKeyFor({ domain: DOMAIN, pathname: location.pathname, title: document.title, mode: 'manga' });
   const seriesTitle = comicSeriesTitle(document.title) || document.title || DOMAIN;
   const chapterTitle = String(document.title || '').trim().slice(0, 180);
-  // Start with tiny batches so the first frames appear after a few seconds,
-  // then use larger batches: fewer model round-trips and more chapter context
-  // per request (the background worker still caps each model call at 48
-  // blocks / 2600 characters and retries omitted blocks in one extra request).
-  const BATCH_PLAN = [2, 4, 8];
+  requestSeriesProfile(seriesKey, seriesTitle, chapterTitle);
+  // Start with one page so the very first frame appears in seconds, then
+  // 2/4/8 and finally 10-page batches: fewer model round-trips and more
+  // chapter context per request (the background worker still caps each model
+  // call at 48 blocks / 2600 characters and retries omitted blocks once).
+  const BATCH_PLAN = [1, 2, 4, 8];
+  let firstLogSent = false;
   const batchSizeAt = index => index < BATCH_PLAN.length ? BATCH_PLAN[index] : 10;
   const PREP_CONCURRENCY = 2;
   const PREP_LOOKAHEAD = 10;
@@ -466,6 +501,12 @@ async function translateManga(job, options = {}) {
       processed.set(page.img, { src: page.source, at: Date.now(), placed: result.placed, unplaced: (result.unplaced || []).length });
       done++;
     }
+    if (!firstLogSent && done > 0) {
+      firstLogSent = true;
+      // Fire-and-forget: the first rendered batch journal (OCR/patch/prep and
+      // model timings) lands in the diagnostic channel without user action.
+      uploadLog('first-batch-done').catch(() => {});
+    }
     notify('Перевод главы · ' + done + ' из ' + total + (route ? ' · ' + route : ''), 0);
   }
   if (job.aborted) return;
@@ -598,6 +639,7 @@ async function translateNovel(job) {
   const seriesKey = seriesKeyFor({ domain: DOMAIN, pathname: location.pathname, title: document.title, mode: 'novel' });
   const seriesTitle = comicSeriesTitle(document.title) || document.title || DOMAIN;
   const chapterTitle = String(document.title || '').trim().slice(0, 180);
+  requestSeriesProfile(seriesKey, seriesTitle, chapterTitle);
   const total = records.length;
   const jobStarted = performance.now();
   let translated = 0;
@@ -705,6 +747,9 @@ function refreshMode() {
   if (supported) {
     button.hidden = false;
     placeButton();
+    // Build the series profile (Wikipedia + model genre/term knowledge) while
+    // the reader is still on the page, so the first translation already uses it.
+    requestSeriesProfile();
   } else {
     button.hidden = true;
     if (menu && !menu.hidden) closeMenu();
