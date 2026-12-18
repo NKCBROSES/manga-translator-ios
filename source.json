@@ -18,11 +18,11 @@
       "tintColor": "#7FD2BD",
       "category": "utilities",
       "screenshots": [],
-      "version": "0.1.21",
-      "versionDate": "2026-12-18T20:52:51.216Z",
-      "versionDescription": "Сборка 0.1.21 от 2026-12-18. OCR на устройстве, ИИ-перевод текста с памятью серии, вёрстка в облачках, новеллы.",
+      "version": "0.1.22",
+      "versionDate": "2026-12-18T21:13:10.051Z",
+      "versionDescription": "Сборка 0.1.22 от 2026-12-18. OCR на устройстве, ИИ-перевод текста с памятью серии, вёрстка в облачках, новеллы.",
       "downloadURL": "https://github.com/NKCBROSES/manga-translator-ios/releases/download/latest-build/MangaTranslator.ipa",
-      "size": 729308,
+      "size": 729579,
       "minOSVersion": "17.0"
     }
   ],
