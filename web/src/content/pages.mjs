@@ -40,6 +40,40 @@ function blobToDataUrl(blob) {
   });
 }
 
+function pageFetchImage(url) {
+  return (async () => {
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), 5000) : null;
+    try {
+      // Page-context CORS fetch: the image is usually already in the browser cache.
+      const response = await fetch(url, { mode: 'cors', credentials: 'omit', signal: controller ? controller.signal : undefined });
+      if (!response.ok) throw new Error('страница HTTP ' + response.status);
+      const blob = await response.blob();
+      if (!blob.size) throw new Error('пустой файл');
+      if (blob.size > 25_000_000) throw new Error('файл больше 25 МБ');
+      return { dataUrl: await blobToDataUrl(blob), via: 'page', bytes: blob.size };
+    } finally { if (timer) clearTimeout(timer); }
+  })();
+}
+
+function backgroundFetchImage(url) {
+  return (async () => {
+    // Background fetch with host permissions (no page CORS/taint restrictions).
+    const response = await sendMessage({ type: 'mt-fetch-image', url, referrer: location.href }, 22_000);
+    const dataUrl = response && response.dataUrl ? response.dataUrl : '';
+    if (!dataUrl) throw new Error('фоновая загрузка: нет данных');
+    return { dataUrl, via: 'background', bytes: response.bytes || Math.round(dataUrl.length * 0.75) };
+  })();
+}
+
+async function fetchHttpsImageData(url, host) {
+  // Try both routes at once and take whichever answers first: waiting for a
+  // hanging CORS fetch before the background route used to cost 40-70 s per page.
+  const result = await Promise.any([pageFetchImage(url), backgroundFetchImage(url)]);
+  traceDiag('Картинка ' + host + ': загрузка OK (' + result.via + ', ' + Math.round(result.bytes / 1024) + ' КБ)');
+  return result.dataUrl;
+}
+
 async function resolveCleanSource(img) {
   if (img.complete && img.naturalWidth && isCleanElement(img)) {
     traceDiag('Картинка: читаю напрямую со страницы');
@@ -57,12 +91,10 @@ async function resolveCleanSource(img) {
   let lastError;
   for (const url of urls) {
     try {
+      let dataUrl;
       if (/^data:image\//i.test(url)) {
-        const element = await decodeDataUrl(url);
-        return { element, cleanup() {}, width: element.naturalWidth, height: element.naturalHeight };
-      }
-      let dataUrl = '';
-      if (url.startsWith('blob:')) {
+        dataUrl = url;
+      } else if (url.startsWith('blob:')) {
         const response = await fetch(url);
         if (!response.ok) throw new Error('blob ' + response.status);
         const blob = await response.blob();
@@ -71,34 +103,14 @@ async function resolveCleanSource(img) {
       } else if (url.startsWith('https://')) {
         let host = '?';
         try { host = new URL(url).hostname; } catch { /* ignore */ }
-        // 1) Page-context CORS fetch: the image is usually already in the browser cache.
-        try {
-          const pageResponse = await fetch(url, { mode: 'cors', credentials: 'omit', signal: AbortSignal.timeout?.(8000) });
-          if (pageResponse.ok) {
-            const blob = await pageResponse.blob();
-            if (blob.size && blob.size <= 25_000_000) {
-              dataUrl = await blobToDataUrl(blob);
-              traceDiag('Картинка ' + host + ': fetch со страницы OK, ' + Math.round(blob.size / 1024) + ' КБ');
-            }
-          } else {
-            traceDiag('Картинка ' + host + ': fetch со страницы HTTP ' + pageResponse.status);
-          }
-        } catch (error) {
-          traceDiag('Картинка ' + host + ': fetch со страницы не вышел (' + String((error && error.message) || error).slice(0, 70) + ')');
-        }
-        // 2) Background fetch with host permissions (no page CORS/taint restrictions).
-        if (!dataUrl) {
-          const response = await sendMessage({ type: 'mt-fetch-image', url, referrer: location.href }, 35_000);
-          dataUrl = response && response.dataUrl ? response.dataUrl : '';
-          if (dataUrl) traceDiag('Картинка ' + host + ': фоновая загрузка OK, ' + Math.round((dataUrl.length * 0.75) / 1024) + ' КБ');
-        }
+        dataUrl = await fetchHttpsImageData(url, host);
       }
       if (!dataUrl) throw new Error('нет данных');
       const element = await decodeDataUrl(dataUrl);
       return { element, cleanup() {}, width: element.naturalWidth, height: element.naturalHeight };
     } catch (error) {
-      lastError = error;
-      traceDiag('Источник не сработал: ' + String((error && error.message) || error).slice(0, 140));
+      lastError = error && error.errors && error.errors.length ? error.errors[0] : error;
+      traceDiag('Источник не сработал: ' + String((lastError && lastError.message) || lastError).slice(0, 140));
     }
   }
   const details = lastError && lastError.message ? ' (' + String(lastError.message).slice(0, 80) + ')' : '';
@@ -395,7 +407,7 @@ export function dedupeBlocks(blocks) {
 /** Estimate whether a text region sits on flat paper so it can be erased safely. */
 function sampleBackground(sourceEl, W, H, bbox) {
   try {
-    const size = 24;
+    const size = 40;
     const marginX = 0.012, marginY = 0.012;
     const x0 = Math.max(0, bbox.x - marginX), y0 = Math.max(0, bbox.y - marginY);
     const x1 = Math.min(1, bbox.x + bbox.w + marginX), y1 = Math.min(1, bbox.y + bbox.h + marginY);
@@ -419,23 +431,33 @@ function sampleBackground(sourceEl, W, H, bbox) {
     }
     let best = null;
     for (const bin of bins.values()) if (!best || bin[0] > best[0]) best = bin;
-    if (!best) return { background: '#ffffff', flat: false, flatness: 0 };
+    if (!best) return { background: '#ffffff', flat: false, flatness: 0, inkColor: '' };
     const mean = [best[1] / best[0], best[2] / best[0], best[3] / best[0]];
     let near = 0, total = 0;
+    let inkR = 0, inkG = 0, inkB = 0, inkCount = 0;
     for (let y = 0; y < size; y++) {
       for (let x = 0; x < size; x++) {
-        if (x !== 0 && y !== 0 && x !== size - 1 && y !== size - 1) continue;
         const i = (y * size + x) * 4;
-        total++;
-        const diff = Math.max(Math.abs(data[i] - mean[0]), Math.abs(data[i + 1] - mean[1]), Math.abs(data[i + 2] - mean[2]));
-        if (diff <= 30) near++;
+        const r = data[i], g = data[i + 1], b = data[i + 2];
+        const border = x === 0 || y === 0 || x === size - 1 || y === size - 1;
+        if (border) {
+          total++;
+          const diff = Math.max(Math.abs(r - mean[0]), Math.abs(g - mean[1]), Math.abs(b - mean[2]));
+          if (diff <= 30) near++;
+        }
+        const contrast = Math.max(Math.abs(r - mean[0]), Math.abs(g - mean[1]), Math.abs(b - mean[2]));
+        const lum = (r * 299 + g * 587 + b * 114) / 1000;
+        if (contrast > 70 && lum < 150) { inkR += r; inkG += g; inkB += b; inkCount++; }
       }
     }
     const hex = '#' + mean.map(v => Math.round(v).toString(16).padStart(2, '0')).join('');
     const flatness = total ? near / total : 0;
-    return { background: hex, flat: flatness >= 0.78, flatness };
+    const inkColor = inkCount >= 8
+      ? '#' + [inkR, inkG, inkB].map(v => Math.round(v / inkCount).toString(16).padStart(2, '0')).join('')
+      : '';
+    return { background: hex, flat: flatness >= 0.78, flatness, inkColor };
   } catch {
-    return { background: '#ffffff', flat: false, flatness: 0 };
+    return { background: '#ffffff', flat: false, flatness: 0, inkColor: '' };
   }
 }
 
@@ -473,8 +495,11 @@ async function prepareMangaPage(img, index) {
     for (const block of blocks) {
       if (block.bubble) continue;
       const info = sampleBackground(clean.element, W, H, block.bbox);
-      if (info.flat) { block.background = info.background; block.flat = true; }
-      else { block.textOnly = true; }
+      if (info.flat) {
+        block.background = info.background;
+        block.flat = true;
+        if (info.inkColor) block.inkColor = info.inkColor;
+      } else { block.textOnly = true; }
     }
     blocks = blocks.filter(block => block.text.trim());
     blocks.sort((a, b) => a.bbox.y - b.bbox.y || a.bbox.x - b.bbox.x);

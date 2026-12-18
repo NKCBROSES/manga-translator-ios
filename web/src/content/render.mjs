@@ -1,11 +1,23 @@
 // SVG overlay: erases recognized lettering and typesets the Russian text inside
 // the detected speech-bubble contour. Layout heuristics are ported from the
 // 0.10.0 renderer (reader.js paint()), adapted to native OCR blocks.
+// The goal is visual continuity with the original page: same placement, close
+// to the original letter size and line breaks, same ink colour, same class of
+// lettering (brush/handwriting, italic thoughts, bold display lettering).
+
+import { pointInPolygon } from './bubbles.mjs';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 let overlayClipCounter = 0;
 const overlayParents = new WeakMap();
 const overlayRecords = new Map(); // img -> { source, layer, cleanup, position }
+
+// Filled by web/build.mjs with the base64-encoded Caveat typeface (OFL).
+// Kept as a placeholder so the source tree stays readable.
+const CAVEAT_FONT_B64 = '__MT_CAVEAT_B64__';
+let brushFontPromise = null;
+let brushFamily = 'MT Caveat';
+let brushFontFailed = false;
 
 function svgEl(tag, attributes) {
   const node = document.createElementNS(SVG_NS, tag);
@@ -13,9 +25,33 @@ function svgEl(tag, attributes) {
   return node;
 }
 
-function sourceCaps(text) {
+export function sourceCaps(text) {
   const letters = String(text || '').replace(/[^\p{L}]/gu, '');
   return letters.length >= 3 && letters === letters.toUpperCase() && letters !== letters.toLowerCase();
+}
+
+/** Hand-drawn / brush lettering: slanted ink on speech or emphasis text. */
+export function brushLettering(item) {
+  if (!item) return false;
+  if (item.lettering === 'brush') return true;
+  const ink = item.ink || (item.bubble && item.bubble.ink);
+  return Boolean(ink && ink.slanted && (!item.kind || item.kind === 'speech' || item.style === 'emphasis'));
+}
+
+async function loadComicFont(items) {
+  if (brushFontFailed || !items.some(brushLettering)) return;
+  if (!document.fonts || typeof FontFace !== 'function') { brushFontFailed = true; brushFamily = 'Trebuchet MS'; return; }
+  brushFontPromise ??= (async () => {
+    try {
+      const bytes = Uint8Array.from(atob(CAVEAT_FONT_B64), ch => ch.charCodeAt(0));
+      const face = new FontFace('MT Caveat', bytes.buffer, { weight: '400 700' });
+      document.fonts.add(await face.load());
+    } catch {
+      brushFontFailed = true;
+      brushFamily = 'Trebuchet MS';
+    }
+  })();
+  await brushFontPromise;
 }
 
 function wrapLines(ctx, text, maxWidth) {
@@ -38,12 +74,26 @@ function isDarkColor(hex) {
 
 /**
  * Find a font size and line breaks that keep every line's corners inside the
- * polygon. Returns { runs, fontSize } or null.
+ * polygon. `align` can be center (bubbles), left or right (free captions).
+ * Returns { runs, fontSize } or null.
  */
-function fitText(ctx, options) {
-  const { phrase, points, center, boxWidth, blockHeight, mustRead, strong, italic, family, stretch, maxSizeFactor, proportionList, stepFactor } = options;
-  const maxSize = Math.floor(Math.min(blockHeight * maxSizeFactor, boxWidth * 0.45, mustRead * 3));
-  for (let size = maxSize; size >= mustRead; size--) {
+export function fitText(ctx, options) {
+  const {
+    phrase, points, center, anchorX, align = 'center', boxWidth, blockHeight,
+    mustRead, startSize, strong, italic, family, stretch, maxSizeFactor,
+    proportionList, stepFactor
+  } = options;
+  const anchor = align === 'left' ? 'start' : align === 'right' ? 'end' : 'middle';
+  const x = Number.isFinite(anchorX) ? anchorX : center[0];
+  const fitMax = Math.max(1, Math.floor(Math.min(
+    blockHeight * maxSizeFactor,
+    boxWidth * 0.45,
+    mustRead * 3
+  )));
+  const desired = Number.isFinite(startSize) && startSize > 0 ? Math.round(startSize) : fitMax;
+  const top = Math.max(1, Math.min(fitMax, Math.max(desired, Math.min(mustRead, fitMax))));
+  const bottom = Math.max(1, Math.min(top, mustRead));
+  for (let size = top; size >= bottom; size--) {
     ctx.font = (italic ? 'italic ' : '') + (strong ? '700 ' : '500 ') + size + 'px "' + family + '"';
     for (const proportion of proportionList) {
       const lines = wrapLines(ctx, phrase, boxWidth * proportion / stretch);
@@ -54,17 +104,37 @@ function fitText(ctx, options) {
       const descent = Math.max(0, ...metrics.map(m => m.actualBoundingBoxDescent || 0));
       const total = (lines.length - 1) * step + ascent + descent;
       if (total > blockHeight) continue;
-      const runs = lines.map((line, i) => ({
-        line,
-        baseline: center[1] - total / 2 + ascent + i * step,
-        half: metrics[i].width * stretch / 2 + size * 0.10
-      }));
-      const fits = runs.every(run => [-1, 0, 1].every(dx => [-ascent, descent].every(dy =>
-        pointInPolygon(points, center[0] + dx * run.half, run.baseline + dy))));
-      if (fits) return { runs, fontSize: size };
+      const runs = lines.map((line, i) => {
+        const baseline = center[1] - total / 2 + ascent + i * step;
+        const width = metrics[i].width * stretch;
+        const left = anchor === 'start' ? x : anchor === 'end' ? x - width : x - width / 2;
+        return { line, baseline, left, right: left + width, x, anchor };
+      });
+      const pad = size * 0.10;
+      const fits = runs.every(run => [run.left - pad, run.right + pad].every(px => [-ascent, descent].every(dy =>
+        pointInPolygon(points, px, run.baseline + dy))));
+      if (fits) return { runs, fontSize: size, anchor, x };
     }
   }
   return null;
+}
+
+/** Original text metrics: typical OCR line height and alignment of the source. */
+export function sourceMetrics(item) {
+  const lines = Array.isArray(item.lines) ? item.lines.filter(l => l && l.h > 0 && l.w > 0) : [];
+  const heights = lines.map(l => l.h).sort((a, b) => a - b);
+  const medianLineH = heights.length
+    ? (heights.length % 2 ? heights[(heights.length - 1) / 2] : (heights[heights.length / 2 - 1] + heights[heights.length / 2]) / 2)
+    : 0;
+  let align = 'center';
+  if (!item.bubble && lines.length >= 2) {
+    const lefts = lines.map(l => l.x), rights = lines.map(l => l.x + l.w);
+    const spread = arr => Math.max(...arr) - Math.min(...arr);
+    const width = Math.max(...lines.map(l => l.w)) || 1;
+    if (spread(lefts) < width * 0.08 && spread(lefts) < spread(rights)) align = 'left';
+    else if (spread(rights) < width * 0.08 && spread(rights) < spread(lefts)) align = 'right';
+  }
+  return { medianLineH, align };
 }
 
 function overlayParentFor(img) {
@@ -157,26 +227,28 @@ function mountOverlay(img, layer, source) {
  * items: blocks enriched with { ru, kind }.
  * options: { sfx: boolean }
  */
-function renderPageOverlay(page, items, options = {}) {
+async function renderPageOverlay(page, items, options = {}) {
   const img = page.img;
   removeOverlay(img);
+  const ctx = document.createElement('canvas').getContext('2d');
+  if (!ctx) return { placed: 0, unplaced: items.slice(), svg: null };
+  await loadComicFont(items);
+  const unitsX = 1000;
   const unitsY = Math.max(1, Math.round(1000 * page.height / page.width));
   const layer = svgEl('svg', {
-    xmlns: SVG_NS, viewBox: '0 0 1000 ' + unitsY, width: 1000, height: unitsY,
+    xmlns: SVG_NS, viewBox: '0 0 ' + unitsX + ' ' + unitsY, width: unitsX, height: unitsY,
     preserveAspectRatio: 'none', 'aria-label': 'Перевод страницы'
   });
-  const ctx = document.createElement('canvas').getContext('2d');
   const unplaced = [];
-  if (!ctx) return { placed: 0, unplaced: items.slice(), svg: null };
   const renderCfg = (typeof CONTENT_CONFIG !== 'undefined' && CONTENT_CONFIG && CONTENT_CONFIG.render) ? CONTENT_CONFIG.render : {};
   const minCssPx = Number(renderCfg.minCssPx) || 12;
   const sansFont = typeof renderCfg.sansFont === 'string' && renderCfg.sansFont ? renderCfg.sansFont : 'Trebuchet MS';
   const titleFont = typeof renderCfg.titleFont === 'string' && renderCfg.titleFont ? renderCfg.titleFont : 'Arial';
   const screen = (img.getBoundingClientRect && img.getBoundingClientRect().width) || Math.min(window.innerWidth || 390, 390);
-  const mustRead = Math.ceil(minCssPx * 1000 / Math.max(120, screen));
+  const mustRead = Math.ceil(minCssPx * unitsX / Math.max(120, screen));
   const occupied = [];
   let placed = 0;
-  const sx = value => value * 1000;
+  const sx = value => value * unitsX;
   const sy = value => value * unitsY;
   for (const item of items) {
     if (!item.ru || !item.ru.trim()) continue;
@@ -191,7 +263,8 @@ function renderPageOverlay(page, items, options = {}) {
       flatTitle = Boolean(b.flatTitle);
       background = /^#[0-9a-f]{6}$/i.test(b.background || '') ? b.background : '#ffffff';
       palette = Array.isArray(b.palette) && b.palette.length >= 2 ? b.palette : ['#281518', '#281518'];
-      center = ink ? [sx(ink.center[0]), sy(ink.center[1])] : [box.x + box.w / 2, box.y + box.h / 2];
+      center = ink && Array.isArray(ink.center) ? [sx(ink.center[0]), sy(ink.center[1])] : [box.x + box.w / 2, box.y + box.h / 2];
+      lines = Array.isArray(item.lines) ? item.lines : [];
     } else {
       points = item.polygon.map(([x, y]) => [sx(x), sy(y)]);
       box = { x: sx(item.bbox.x), y: sy(item.bbox.y), w: sx(item.bbox.w), h: sy(item.bbox.h) };
@@ -211,38 +284,66 @@ function renderPageOverlay(page, items, options = {}) {
     const blockHeight = letters ? box.h * 0.98
       : ink && ink.height ? Math.min(box.h * 0.85, Math.max(box.h * 0.78, sy(ink.height) * 1.2))
         : box.h * 0.85;
+    const metrics = sourceMetrics({ ...item, lines });
     const caps = sourceCaps(item.text || '');
     const style = item.style || 'normal';
-    const strong = Boolean(letters || flatTitle || style === 'emphasis' || caps);
-    const italic = Boolean((ink && ink.slanted) || style === 'thought' || style === 'whisper');
-    const family = flatTitle ? titleFont : sansFont;
+    const brush = brushLettering({ ...item, ink });
+    const strong = Boolean(letters || flatTitle || brush || style === 'emphasis' || caps);
+    const italic = Boolean(!brush && ((ink && ink.slanted) || style === 'thought' || style === 'whisper'));
+    const family = brush ? brushFamily
+      : flatTitle ? titleFont
+        : item.lettering === 'serif' ? 'Georgia' : sansFont;
     const proportionList = letters ? [0.96] : [0.84, 0.72, 0.60, 0.48];
+    const sourceLineH = metrics.medianLineH ? sy(metrics.medianLineH) : 0;
+    // Keep close to the original lettering size instead of stretching the
+    // translation to fill the whole balloon.
+    const sourceSize = (!letters && !flatTitle && sourceLineH) ? sourceLineH * 0.95 : 0;
+    const align = item.bubble ? 'center' : metrics.align;
+    const anchorX = align === 'left' ? box.x : align === 'right' ? box.x + box.w : center[0];
+    const stretch = flatTitle && !brush ? 0.80 : 1;
+    const stepFactor = brush ? 1.04 : 1.16;
+    const phrase = caps ? String(item.ru).toLocaleUpperCase('ru') : String(item.ru);
 
     let layout = fitText(ctx, {
-      phrase: item.ru,
-      points, center, boxWidth: box.w, blockHeight, mustRead, strong, italic, family,
-      stretch: flatTitle ? 0.80 : 1,
+      phrase, points, center, anchorX, align, boxWidth: box.w, blockHeight, mustRead,
+      startSize: sourceSize || undefined, strong, italic, family, stretch,
       maxSizeFactor: (letters || flatTitle) ? 0.95 : 0.55,
-      proportionList, stepFactor: 1.16
+      proportionList, stepFactor
     });
-    let phrase = item.ru, stretch = flatTitle ? 0.80 : 1;
+    let finalPhrase = phrase;
+    let finalStrong = strong;
+    let finalStretch = stretch;
     if (!layout) {
       // Compact pass: no forced upper case, tighter leading, slightly narrower glyphs.
-      phrase = item.ru;
-      stretch = 0.82;
+      finalPhrase = String(item.ru);
+      finalStrong = false;
+      finalStretch = 0.82;
       layout = fitText(ctx, {
-        phrase, points, center, boxWidth: box.w, blockHeight, mustRead, strong: false, italic, family,
-        stretch, maxSizeFactor: (letters || flatTitle) ? 0.95 : 0.55,
-        proportionList: [0.92, 0.80, 0.68, 0.56], stepFactor: 1.06
+        phrase: finalPhrase, points, center, anchorX, align, boxWidth: box.w, blockHeight, mustRead,
+        startSize: sourceSize || undefined, strong: finalStrong, italic, family, stretch: finalStretch,
+        maxSizeFactor: (letters || flatTitle) ? 0.95 : 0.55,
+        proportionList: [0.92, 0.80, 0.68, 0.56], stepFactor: brush ? 1.04 : 1.06
       });
     }
     if (!layout) { unplaced.push(item); continue; }
     const fontSize = layout.fontSize;
 
-    // Erase the original lettering.
+    // Erase the original lettering without touching the balloon outline/art.
     const outline = 'M' + points.map(p => p.join(' ')).join('L') + 'Z';
     if (item.bubble) {
+      if (letters) {
+        const pad = fontSize * 0.09;
+        for (const run of layout.runs) {
+          layer.append(svgEl('rect', {
+            x: run.left, y: run.baseline - fontSize * 0.92,
+            width: Math.max(1, run.right - run.left), height: fontSize * 1.22,
+            rx: pad, fill: background
+          }));
+        }
+      }
       if (flatTitle) {
+        layer.append(svgEl('path', { d: outline, fill: background }));
+      } else if (letters && (item.bubble.light || !ink || !Array.isArray(ink.runs) || ink.runs.length <= 1)) {
         layer.append(svgEl('path', { d: outline, fill: background }));
       } else if (ink && Array.isArray(ink.runs) && ink.runs.length) {
         const id = 'mt-ink-' + (++overlayClipCounter);
@@ -272,7 +373,9 @@ function renderPageOverlay(page, items, options = {}) {
     }
 
     // Text color: original ink color when known, otherwise contrast with paper.
-    let color = (ink && ink.color) || (isDarkColor(background) ? '#ffffff' : '#161616');
+    let color = item.bubble
+      ? ((ink && ink.color) || (isDarkColor(background) ? '#ffffff' : '#161616'))
+      : (item.inkColor && /^#[0-9a-f]{6}$/i.test(item.inkColor) ? item.inkColor : (isDarkColor(background) ? '#ffffff' : '#161616'));
     let fill = color;
     if (flatTitle && palette[0] !== palette[1]) {
       const id = 'mt-fill-' + (++overlayClipCounter);
@@ -285,11 +388,17 @@ function renderPageOverlay(page, items, options = {}) {
     }
     for (const run of layout.runs) {
       const text = svgEl('text', {
-        x: center[0], y: run.baseline, 'font-family': family, 'font-size': fontSize,
-        'font-weight': strong ? 700 : 500, 'font-style': italic ? 'italic' : 'normal',
-        'text-anchor': 'middle', fill, style: 'font:' + ctx.font + ';text-anchor:middle;fill:' + fill
+        x: run.x, y: run.baseline, 'font-family': family, 'font-size': fontSize,
+        'font-weight': finalStrong ? 700 : 500, 'font-style': italic ? 'italic' : 'normal',
+        'text-anchor': run.anchor, fill, style: 'font:' + ctx.font + ';text-anchor:' + run.anchor + ';fill:' + fill
       });
-      if (stretch !== 1) text.setAttribute('transform', 'translate(' + center[0] + ' 0) scale(' + stretch + ' 1) translate(' + (-center[0]) + ' 0)');
+      if (finalStretch !== 1) text.setAttribute('transform', 'translate(' + run.x + ' 0) scale(' + finalStretch + ' 1) translate(' + (-run.x) + ' 0)');
+      if (brush && finalStrong) {
+        text.setAttribute('stroke', color);
+        text.setAttribute('stroke-width', String(fontSize * 0.043));
+        text.setAttribute('stroke-linejoin', 'round');
+        text.setAttribute('paint-order', 'stroke fill');
+      }
       text.textContent = run.line;
       layer.append(text);
     }

@@ -7,7 +7,7 @@ export const REMOTE_CONFIG_TTL_MS = 5 * 60 * 1000;
 
 export const DEFAULT_REMOTE_CONFIG = {
   schema: 1,
-  chunk: { maxChars: 2200, maxBlocks: 40 },
+  chunk: { maxChars: 2600, maxBlocks: 48 },
   prompt: { extraRules: '' },
   memory: { promptChars: 7000, recentChaptersInPrompt: 14 },
   render: { minCssPx: 12, sansFont: 'Trebuchet MS', titleFont: 'Arial' },

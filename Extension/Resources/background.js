@@ -607,7 +607,7 @@ const REMOTE_CONFIG_TTL_MS = 5 * 60 * 1000;
 
 const DEFAULT_REMOTE_CONFIG = {
   schema: 1,
-  chunk: { maxChars: 2200, maxBlocks: 40 },
+  chunk: { maxChars: 2600, maxBlocks: 48 },
   prompt: { extraRules: '' },
   memory: { promptChars: 7000, recentChaptersInPrompt: 14 },
   render: { minCssPx: 12, sansFont: 'Trebuchet MS', titleFont: 'Arial' },
@@ -730,7 +730,7 @@ function remoteConfigChanged(a, b) {
 // Prompt construction and response validation for text-only LLM translation.
 
 
-const CHUNK_DEFAULTS = { maxChars: 2200, maxBlocks: 40 };
+const CHUNK_DEFAULTS = { maxChars: 2600, maxBlocks: 48 };
 
 const KINDS = new Set(['speech', 'caption', 'title', 'label', 'sfx']);
 
@@ -749,7 +749,9 @@ const COMMON_RULES = [
 const MANGA_RULES = [
   'Ты переводишь блоки текста, распознанные на страницах манги/комикса. Блоки внутри одного облачка уже объединены; реплика может быть разбита на несколько строк — переводи её как одну связную фразу.',
   'Текст может быть внутри облачков и снаружи: заголовки, подписи, вывески, пояснения, мысли, звукоподражания. Для каждого блока укажи kind: "speech" — обычная речь и мысли; "caption" — повествование, пояснения, подписи автора; "title" — заголовки и крупные надписи; "label" — короткие вывески, названия, ярлыки; "sfx" — звукоподражание или звуковой эффект (бах, шух, вжух, bang, whoosh и т. п.). Если блок — звукоподражание, в ru верни исходный текст без перевода. Сомневаешься между речью и звуком — выбирай "speech".',
-  'Не переводи и не транслитерируй имена собственные как обычные слова. Названия техник и навыков из памяти серии используй строго в готовом виде.'
+  'Не переводи и не транслитерируй имена собственные как обычные слова. Названия техник и навыков из памяти серии используй строго в готовом виде.',
+  'Перевод каждой реплики должен быть естественным, живым и по возможности компактным, чтобы тот же смысл помещался в облачко того же размера. Не сокращай важные детали и не пересказывай, но избегай лишних слов, повторов и канцеляризмов; для коротких реплик выбирай короткие русские формулировки.',
+  'Сохраняй форму и силу оригинала: если реплика набрана ЗАГЛАВНЫМИ, содержит растянутые звуки, многоточия, обрывы фраз или восклицания, передай это в переводе. Не добавляй пояснений от себя и не меняй смысл.'
 ];
 
 const NOVEL_RULES = [
@@ -789,7 +791,10 @@ function buildTranslationPrompt({ mode, seriesTitle, chapterTitle, chapterUrl, m
   parts.push('БЛОКИ ДЛЯ ПЕРЕВОДА (JSON):\n' + JSON.stringify(payload));
   parts.push(RESPONSE_SHAPE);
   const total = charCount(blocks);
-  const maxTokens = Math.min(8192, Math.max(700, Math.ceil(total * 1.8 + 500)));
+  // A tight output budget keeps requests under free-tier tokens-per-minute
+  // limits (e.g. Groq's 8000 TPM) while still leaving room for JSON metadata
+  // per block (id/ru/kind) and the memory update fields.
+  const maxTokens = Math.min(8192, Math.max(700, Math.ceil(total * 0.65 + blocks.length * 26 + 300)));
   return { prompt: parts.join('\n\n'), maxTokens };
 }
 
@@ -874,6 +879,9 @@ const DEFAULT_SETTINGS = { sourceLanguage: 'auto', sfx: false };
 
 const keySecretCache = new Map();
 const cooldowns = new Map();
+// Remember the last key/provider that answered successfully and try it first
+// next time (avoids paying for the same failing/oversized provider every batch).
+let preferredKeyId = '';
 
 // ---------------------------------------------------------------------------
 // Native messaging (SafariWebExtensionHandler.swift)
@@ -1076,7 +1084,9 @@ async function listKeyAccountIds() {
 }
 
 async function callModelWithFallback(prompt, maxTokens) {
-  const metas = (await loadKeysMeta()).filter(meta => meta && meta.enabled !== false && PROVIDERS[meta.provider]);
+  const available = (await loadKeysMeta()).filter(meta => meta && meta.enabled !== false && PROVIDERS[meta.provider]);
+  const preferred = preferredKeyId ? available.find(meta => meta.id === preferredKeyId) : null;
+  const metas = preferred ? [preferred, ...available.filter(meta => meta.id !== preferredKeyId)] : available;
   if (!metas.length) {
     throw Object.assign(new Error('Не добавлено ни одного API-ключа. Нажмите значок расширения рядом с адресной строкой Safari → «Ключи API».'), { code: 'no-keys' });
   }
@@ -1099,6 +1109,7 @@ async function callModelWithFallback(prompt, maxTokens) {
       attempted++;
       try {
         const result = await callProvider(route, prompt, maxTokens);
+        preferredKeyId = meta.id;
         return { ...result, routeLabel: label, provider: meta.provider, keyId: meta.id };
       } catch (error) {
         if (error.status === 429) {
@@ -1201,8 +1212,17 @@ async function handleTranslateBatch(msg) {
     if (parsed.update.overallSummary) finalUpdate.overallSummary = parsed.update.overallSummary;
     if (parsed.update.styleNotes) finalUpdate.styleNotes = parsed.update.styleNotes;
     collected.push(...parsed.items);
-    for (const block of parsed.missing) {
-      await runChunk([block], Math.min(3, depth + 1));
+    if (parsed.missing.length && depth < 3) {
+      // Retry all omitted blocks in one request instead of one request per block.
+      try {
+        await runChunk(parsed.missing, depth + 1);
+      } catch (error) {
+        if (parsed.missing.length > 1) {
+          for (const block of parsed.missing) {
+            try { await runChunk([block], depth + 1); } catch { /* leave for another attempt */ }
+          }
+        }
+      }
     }
   }
 
@@ -1552,7 +1572,7 @@ async function handleFetchImage(msg) {
   }
   const referrer = typeof msg.referrer === 'string' && /^https:\/\//i.test(msg.referrer) ? msg.referrer : '';
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 25_000);
+  const timer = setTimeout(() => controller.abort(), 15_000);
   let response;
   try {
     const baseOptions = {

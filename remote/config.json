@@ -1,8 +1,8 @@
 {
   "schema": 1,
   "chunk": {
-    "maxChars": 2200,
-    "maxBlocks": 40
+    "maxChars": 2600,
+    "maxBlocks": 48
   },
   "prompt": {
     "extraRules": ""

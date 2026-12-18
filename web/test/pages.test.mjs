@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import { planBands, mapBandLine, clusterFreeLines, joinLines, buildBlocks, dedupeBlocks } from '../src/content/pages.mjs';
 import { letteringBlocks } from '../src/content/lettering.mjs';
 import { findBubbles, enclosedInk, pointInPolygon } from '../src/content/bubbles.mjs';
+import { fitText, sourceCaps, sourceMetrics, brushLettering } from '../src/content/render.mjs';
 
 test('long webtoon strips are split into overlapping bands', () => {
   const normal = planBands(800, 1200);
@@ -129,6 +130,70 @@ function syntheticBalloonPage() {
   }
   return { data, width: W, height: H };
 }
+
+function fakeCanvasContext() {
+  return {
+    font: '',
+    measureText(text) {
+      const match = /(\d+)px/.exec(this.font);
+      const size = match ? Number(match[1]) : 10;
+      return { width: String(text).length * size * 0.55, actualBoundingBoxAscent: size * 0.75, actualBoundingBoxDescent: size * 0.2 };
+    }
+  };
+}
+
+test('typesetting preserves original size, alignment and lettering style', () => {
+  const ctx = fakeCanvasContext();
+  const square = [[0, 0], [1000, 0], [1000, 1000], [0, 1000]];
+  // The source lettering was 30 SVG units tall: the translation must not be
+  // blown up to fill the whole balloon (old renderer started at ~165).
+  const fitted = fitText(ctx, {
+    phrase: 'Привет, мир!', points: square, center: [500, 500], anchorX: 500, align: 'center',
+    boxWidth: 520, blockHeight: 420, mustRead: 20, startSize: 30, strong: true, italic: false,
+    family: 'Trebuchet MS', stretch: 1, maxSizeFactor: 0.55, proportionList: [0.84, 0.72, 0.60, 0.48], stepFactor: 1.16
+  });
+  assert.ok(fitted);
+  assert.ok(fitted.fontSize <= 30 && fitted.fontSize >= 20, 'font size stays close to the source size');
+  assert.equal(fitted.anchor, 'middle');
+  assert.ok(fitted.runs.every(run => run.left >= 0 && run.right <= 1000));
+  // A longer translation shrinks to fit but remains inside the contour.
+  const long = fitText(ctx, {
+    phrase: 'Я думал, что ты уже давно ушёл и не вернёшься обратно.', points: square,
+    center: [500, 500], anchorX: 500, align: 'center', boxWidth: 420, blockHeight: 80,
+    mustRead: 20, startSize: 30, strong: false, italic: false, family: 'Trebuchet MS',
+    stretch: 1, maxSizeFactor: 0.55, proportionList: [0.84, 0.72, 0.60, 0.48], stepFactor: 1.16
+  });
+  assert.ok(long && long.fontSize < fitted.fontSize);
+
+  assert.equal(sourceCaps('WAIT FOR ME!'), true);
+  assert.equal(sourceCaps('Wait for me!'), false);
+  assert.equal(sourceCaps('OK'), false);
+  assert.equal(brushLettering({ kind: 'speech', bubble: { ink: { slanted: true } } }), true);
+  assert.equal(brushLettering({ kind: 'caption', ink: { slanted: true } }), false);
+  assert.equal(brushLettering({ kind: 'speech', ink: { slanted: false } }), false);
+
+  const left = sourceMetrics({ lines: [
+    { x: 0.1, y: 0.1, w: 0.5, h: 0.02 }, { x: 0.1, y: 0.13, w: 0.3, h: 0.024 }
+  ] });
+  assert.equal(left.align, 'left');
+  assert.equal(left.medianLineH, 0.022);
+  const right = sourceMetrics({ lines: [
+    { x: 0.2, y: 0.1, w: 0.3, h: 0.02 }, { x: 0.1, y: 0.13, w: 0.4, h: 0.02 }
+  ] });
+  assert.equal(right.align, 'right');
+  const centered = sourceMetrics({ lines: [
+    { x: 0.2, y: 0.1, w: 0.6, h: 0.02 }, { x: 0.3, y: 0.13, w: 0.4, h: 0.02 }
+  ] });
+  assert.equal(centered.align, 'center');
+  const freeLeftAlign = fitText(ctx, {
+    phrase: 'Он посмотрел на небо и улыбнулся.', points: square, center: [500, 500], anchorX: 100,
+    align: 'left', boxWidth: 600, blockHeight: 300, mustRead: 20, startSize: 32, strong: false,
+    italic: false, family: 'Trebuchet MS', stretch: 1, maxSizeFactor: 0.55, proportionList: [0.84, 0.72, 0.60], stepFactor: 1.16
+  });
+  assert.ok(freeLeftAlign);
+  assert.equal(freeLeftAlign.anchor, 'start');
+  assert.ok(freeLeftAlign.runs.every(run => Math.abs(run.left - 100) < 1e-6), 'left-aligned caption keeps its left edge');
+});
 
 test('detector port still finds a synthetic white balloon with dark lettering', () => {
   const pixels = syntheticBalloonPage();

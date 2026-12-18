@@ -230,6 +230,7 @@ export function enclosedInk({data,width,height},bubble) {
   const slopes=[];
   let inkTop=bottom,inkBottom=top;
   let xsum=0,ysum=0,count=0,colorCount=0,red=0,green=0,blue=0;
+  let coreCount=0,coreR=0,coreG=0,coreB=0;
   for(let start=0;start<region.length;start++) {
     if(region[start]!==1)continue;
     let head=0,end=1,touchesEdge=false,inkCount=0;
@@ -261,6 +262,7 @@ export function enclosedInk({data,width,height},bubble) {
       minX=Math.min(minX,dx);maxX=Math.max(maxX,dx);
       minY=Math.min(minY,dy);maxY=Math.max(maxY,dy);
       sumX+=dx;sumY+=dy;sumXY+=dx*dy;sumYY+=dy*dy;
+      if(lo<110){coreR+=r;coreG+=g;coreB+=b;coreCount++;}
       if(Math.max(r,g,b)-lo>35 && (r*299+g*587+b*114)/1000<145){red+=r;green+=g;blue+=b;colorCount++;}
     }
     inkTop=Math.min(inkTop,top+minY);inkBottom=Math.max(inkBottom,top+maxY);
@@ -285,5 +287,6 @@ export function enclosedInk({data,width,height},bubble) {
   const result={runs,center:[xsum/count/width,ysum/count/height],
     height:(inkBottom-inkTop+1)/height,slanted:slopes.length>=3 && slopes[Math.floor(slopes.length/2)]<-.18};
   if(colorCount>=count*.5)result.color='#'+[red,green,blue].map(sum=>Math.round(sum/colorCount).toString(16).padStart(2,'0')).join('');
+  else if(coreCount>=Math.max(4,count*.25))result.color='#'+[coreR,coreG,coreB].map(sum=>Math.round(sum/coreCount).toString(16).padStart(2,'0')).join('');
   return result;
 }

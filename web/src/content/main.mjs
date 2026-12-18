@@ -315,29 +315,76 @@ async function translateManga(job, options = {}) {
   const seriesKey = seriesKeyFor({ domain: DOMAIN, pathname: location.pathname, title: document.title, mode: 'manga' });
   const seriesTitle = comicSeriesTitle(document.title) || document.title || DOMAIN;
   const chapterTitle = String(document.title || '').trim().slice(0, 180);
-  const BATCH = 3;
+  const BATCH = 6;
+  const PREP_CONCURRENCY = 2;
+  const PREP_LOOKAHEAD = 10;
+  // Page preparation (image download, OCR, bubble detection) runs in a small
+  // background pool: the next pages are already ready while the model translates
+  // the current batch, so OCR no longer adds waiting time between batches.
+  const prepResults = new Array(pending.length);
+  const prepWaiters = new Array(pending.length);
+  let prepStarted = 0, prepRunning = 0;
+  const prepQueue = [];
+  function recordPrep(index, outcome) {
+    prepResults[index] = outcome;
+    const waiters = prepWaiters[index];
+    if (waiters) {
+      prepWaiters[index] = null;
+      for (const resolve of waiters) resolve(outcome);
+    }
+  }
+  function pumpPrep() {
+    while (prepRunning < PREP_CONCURRENCY && prepQueue.length) {
+      const index = prepQueue.shift();
+      const img = pending[index];
+      prepRunning++;
+      (async () => {
+        const src = img.currentSrc || img.src;
+        try {
+          if (job.aborted || !img.isConnected || !img.naturalWidth || processed.get(img)?.src === src) {
+            recordPrep(index, { skip: true });
+            return;
+          }
+          const page = await prepareMangaPage(img, index);
+          page.blockPrefix = index + ':';
+          page.displayNumber = index + 1;
+          recordPrep(index, { page });
+        } catch (error) {
+          failed++;
+          processed.set(img, { src, at: Date.now(), error: (error && error.message) || String(error) });
+          traceDiag('Стр. ' + (index + 1) + ': ошибка подготовки · ' + ((error && error.message) || error));
+          notify('Страница ' + (index + 1) + ' пропущена: ' + ((error && error.message) || 'ошибка'), 3500);
+          recordPrep(index, { error: true, img, src });
+        } finally {
+          prepRunning--;
+          pumpPrep();
+        }
+      })();
+    }
+  }
+  function schedulePrepUpTo(limit) {
+    const end = Math.min(pending.length, limit);
+    while (prepStarted < end) prepQueue.push(prepStarted++);
+    pumpPrep();
+  }
+  function waitForPrep(index) {
+    if (prepResults[index] !== undefined) return Promise.resolve(prepResults[index]);
+    return new Promise(resolve => {
+      (prepWaiters[index] || (prepWaiters[index] = [])).push(resolve);
+    });
+  }
+  schedulePrepUpTo(PREP_LOOKAHEAD);
   for (let cursor = 0; cursor < pending.length && !job.aborted; cursor += BATCH) {
-    const group = pending.slice(cursor, cursor + BATCH);
+    const groupEnd = Math.min(pending.length, cursor + BATCH);
+    schedulePrepUpTo(groupEnd);
     notify('Перевод главы · ' + done + ' из ' + total + ' · читаю страницы…', 0);
     const prepared = [];
-    for (let gi = 0; gi < group.length; gi++) {
-      if (job.aborted) break;
-      const img = group[gi];
-      const src = img.currentSrc || img.src;
-      if (!img.isConnected || !img.naturalWidth) continue;
-      if (processed.get(img)?.src === src) continue;
-      try {
-        const page = await prepareMangaPage(img, gi);
-        page.blockPrefix = (cursor + gi) + ':';
-        page.displayNumber = cursor + gi + 1;
-        prepared.push(page);
-      } catch (error) {
-        failed++;
-        processed.set(img, { src, at: Date.now(), error: error.message || String(error) });
-        traceDiag('Стр. ' + (cursor + gi + 1) + ': ошибка подготовки · ' + (error.message || error));
-        notify('Страница ' + (cursor + gi + 1) + ' пропущена: ' + ((error && error.message) || 'ошибка'), 3500);
-      }
+    for (let index = cursor; index < groupEnd && !job.aborted; index++) {
+      const outcome = await waitForPrep(index);
+      if (outcome && outcome.page) prepared.push(outcome.page);
     }
+    // Keep preparing ahead while the model is busy with this batch.
+    schedulePrepUpTo(groupEnd + PREP_LOOKAHEAD);
     if (!prepared.length) continue;
     const blocks = [];
     for (const page of prepared) {
@@ -387,7 +434,7 @@ async function translateManga(job, options = {}) {
       }
       let result = { placed: 0, unplaced: [] };
       if (items.length) {
-        try { result = renderPageOverlay(page, items, { sfx: settings.sfx }); }
+        try { result = await renderPageOverlay(page, items, { sfx: settings.sfx }); }
         catch (error) {
           traceDiag('Вёрстка: ошибка · ' + (error.message || error));
           result = { placed: 0, unplaced: items };
@@ -487,7 +534,7 @@ async function translateNovel(job) {
   const chunks = [];
   let current = [], size = 0;
   for (const record of records) {
-    if (current.length && (current.length >= 24 || size + record.text.length > 2200)) {
+    if (current.length && (current.length >= 36 || size + record.text.length > 2400)) {
       chunks.push(current); current = []; size = 0;
     }
     current.push(record);
@@ -503,7 +550,7 @@ async function translateNovel(job) {
         type: 'mt-translate-batch', mode: 'novel', seriesKey, seriesTitle,
         chapterUrl: location.href, chapterTitle, sourceLanguage: settings.sourceLanguage,
         blocks: chunk.map(record => ({ id: record.id, text: record.text }))
-      });
+      }, 120_000);
     } catch (error) {
       notify(((error && error.message) || 'Ошибка перевода') + ' Готовые абзацы остались на месте.', 6500);
       return;

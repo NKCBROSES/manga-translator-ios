@@ -2,7 +2,7 @@
 
 import { extractJsonObject, charCount } from './util.mjs';
 
-export const CHUNK_DEFAULTS = { maxChars: 2200, maxBlocks: 40 };
+export const CHUNK_DEFAULTS = { maxChars: 2600, maxBlocks: 48 };
 
 const KINDS = new Set(['speech', 'caption', 'title', 'label', 'sfx']);
 
@@ -21,7 +21,9 @@ const COMMON_RULES = [
 const MANGA_RULES = [
   'Ты переводишь блоки текста, распознанные на страницах манги/комикса. Блоки внутри одного облачка уже объединены; реплика может быть разбита на несколько строк — переводи её как одну связную фразу.',
   'Текст может быть внутри облачков и снаружи: заголовки, подписи, вывески, пояснения, мысли, звукоподражания. Для каждого блока укажи kind: "speech" — обычная речь и мысли; "caption" — повествование, пояснения, подписи автора; "title" — заголовки и крупные надписи; "label" — короткие вывески, названия, ярлыки; "sfx" — звукоподражание или звуковой эффект (бах, шух, вжух, bang, whoosh и т. п.). Если блок — звукоподражание, в ru верни исходный текст без перевода. Сомневаешься между речью и звуком — выбирай "speech".',
-  'Не переводи и не транслитерируй имена собственные как обычные слова. Названия техник и навыков из памяти серии используй строго в готовом виде.'
+  'Не переводи и не транслитерируй имена собственные как обычные слова. Названия техник и навыков из памяти серии используй строго в готовом виде.',
+  'Перевод каждой реплики должен быть естественным, живым и по возможности компактным, чтобы тот же смысл помещался в облачко того же размера. Не сокращай важные детали и не пересказывай, но избегай лишних слов, повторов и канцеляризмов; для коротких реплик выбирай короткие русские формулировки.',
+  'Сохраняй форму и силу оригинала: если реплика набрана ЗАГЛАВНЫМИ, содержит растянутые звуки, многоточия, обрывы фраз или восклицания, передай это в переводе. Не добавляй пояснений от себя и не меняй смысл.'
 ];
 
 const NOVEL_RULES = [
@@ -61,7 +63,10 @@ export function buildTranslationPrompt({ mode, seriesTitle, chapterTitle, chapte
   parts.push('БЛОКИ ДЛЯ ПЕРЕВОДА (JSON):\n' + JSON.stringify(payload));
   parts.push(RESPONSE_SHAPE);
   const total = charCount(blocks);
-  const maxTokens = Math.min(8192, Math.max(700, Math.ceil(total * 1.8 + 500)));
+  // A tight output budget keeps requests under free-tier tokens-per-minute
+  // limits (e.g. Groq's 8000 TPM) while still leaving room for JSON metadata
+  // per block (id/ru/kind) and the memory update fields.
+  const maxTokens = Math.min(8192, Math.max(700, Math.ceil(total * 0.65 + blocks.length * 26 + 300)));
   return { prompt: parts.join('\n\n'), maxTokens };
 }
 

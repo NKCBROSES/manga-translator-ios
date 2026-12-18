@@ -10,6 +10,9 @@ const DEFAULT_SETTINGS = { sourceLanguage: 'auto', sfx: false };
 
 const keySecretCache = new Map();
 const cooldowns = new Map();
+// Remember the last key/provider that answered successfully and try it first
+// next time (avoids paying for the same failing/oversized provider every batch).
+let preferredKeyId = '';
 
 // ---------------------------------------------------------------------------
 // Native messaging (SafariWebExtensionHandler.swift)
@@ -212,7 +215,9 @@ async function listKeyAccountIds() {
 }
 
 async function callModelWithFallback(prompt, maxTokens) {
-  const metas = (await loadKeysMeta()).filter(meta => meta && meta.enabled !== false && PROVIDERS[meta.provider]);
+  const available = (await loadKeysMeta()).filter(meta => meta && meta.enabled !== false && PROVIDERS[meta.provider]);
+  const preferred = preferredKeyId ? available.find(meta => meta.id === preferredKeyId) : null;
+  const metas = preferred ? [preferred, ...available.filter(meta => meta.id !== preferredKeyId)] : available;
   if (!metas.length) {
     throw Object.assign(new Error('Не добавлено ни одного API-ключа. Нажмите значок расширения рядом с адресной строкой Safari → «Ключи API».'), { code: 'no-keys' });
   }
@@ -235,6 +240,7 @@ async function callModelWithFallback(prompt, maxTokens) {
       attempted++;
       try {
         const result = await callProvider(route, prompt, maxTokens);
+        preferredKeyId = meta.id;
         return { ...result, routeLabel: label, provider: meta.provider, keyId: meta.id };
       } catch (error) {
         if (error.status === 429) {
@@ -337,8 +343,17 @@ async function handleTranslateBatch(msg) {
     if (parsed.update.overallSummary) finalUpdate.overallSummary = parsed.update.overallSummary;
     if (parsed.update.styleNotes) finalUpdate.styleNotes = parsed.update.styleNotes;
     collected.push(...parsed.items);
-    for (const block of parsed.missing) {
-      await runChunk([block], Math.min(3, depth + 1));
+    if (parsed.missing.length && depth < 3) {
+      // Retry all omitted blocks in one request instead of one request per block.
+      try {
+        await runChunk(parsed.missing, depth + 1);
+      } catch (error) {
+        if (parsed.missing.length > 1) {
+          for (const block of parsed.missing) {
+            try { await runChunk([block], depth + 1); } catch { /* leave for another attempt */ }
+          }
+        }
+      }
     }
   }
 
@@ -688,7 +703,7 @@ async function handleFetchImage(msg) {
   }
   const referrer = typeof msg.referrer === 'string' && /^https:\/\//i.test(msg.referrer) ? msg.referrer : '';
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 25_000);
+  const timer = setTimeout(() => controller.abort(), 15_000);
   let response;
   try {
     const baseOptions = {
