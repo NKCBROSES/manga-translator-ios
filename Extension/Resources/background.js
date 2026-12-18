@@ -1798,11 +1798,12 @@ async function handleSiteTranslate(msg) {
     else missing.push(item);
   }
   let route = '';
-  // Split missing strings into compact batches (<= 40 strings / 2200 chars).
+  // Split missing strings into compact batches (<= 80 strings / 4000 chars),
+  // matching the content script so one page chunk is one model round-trip.
   const batches = [];
   let current = [], size = 0;
   for (const item of missing) {
-    if (current.length && (current.length >= 40 || size + item.text.length > 2200)) {
+    if (current.length && (current.length >= 80 || size + item.text.length > 4000)) {
       batches.push(current); current = []; size = 0;
     }
     current.push(item); size += item.text.length;

@@ -2471,7 +2471,10 @@ function siteTextNeedsTranslation(raw) {
   const trimmed = String(raw || '').trim();
   if (!trimmed || trimmed.length > 2000) return false;
   if (!/\p{L}/u.test(trimmed)) return false;
-  if (/^(?:https?:\/\/|www\.|mailto:|\+?\d[\d\s().-]{5,})/i.test(trimmed)) return false;
+  if (/^(?:https?:\/\/|www\.|mailto:)\S+$/i.test(trimmed)) return false;
+  // Only skip strings that are entirely phone/number formatting. A leading
+  // number followed by CJK words (dates + «统计进行中», «359612张») is real UI text.
+  if (/^\+?\d[\d\s().-]{5,}$/.test(trimmed)) return false;
   if (SITE_CJK_RE.test(trimmed)) return true;
   const letters = (trimmed.match(/\p{L}/gu) || []).length || 1;
   const cyr = (trimmed.match(/[А-Яа-яЁё]/g) || []).length;
@@ -2784,10 +2787,15 @@ async function startSiteTranslation(job, options = {}) {
       }
       return;
     }
+    // Big chunks + a few parallel requests make large portals fast: one
+    // background call handles up to 80 strings / ~4000 chars in one model call.
+    const SITE_CHUNK_ITEMS = 80;
+    const SITE_CHUNK_CHARS = 4000;
+    const SITE_PARALLEL = 3;
     const chunks = [];
     let current = [], size = 0;
     for (const key of pendingKeys) {
-      if (current.length && (current.length >= 35 || size + key.length > 2000)) {
+      if (current.length && (current.length >= SITE_CHUNK_ITEMS || size + key.length > SITE_CHUNK_CHARS)) {
         chunks.push(current); current = []; size = 0;
       }
       current.push(key); size += key.length;
@@ -2795,29 +2803,45 @@ async function startSiteTranslation(job, options = {}) {
     if (current.length) chunks.push(current);
     if (!options.auto) notify('Перевод сайта · ' + done + ' из ' + total + '…', 0);
     let missingKeys = 0;
-    for (const chunk of chunks) {
-      if (job.aborted) return;
-      const response = await sendMessage({
-        type: 'mt-site-translate',
-        items: chunk.map((text, i) => ({ id: 's' + i, text }))
-      }, 65_000);
-      const map = new Map((response.translations || []).map(item => [item.id, item.ru]));
-      for (let i = 0; i < chunk.length; i++) {
-        const key = chunk[i];
-        const rawRu = map.get('s' + i);
-        if (typeof rawRu !== 'string' || !rawRu.trim()) { missingKeys++; continue; }
-        const ru = rawRu.trim();
-        siteTranslationCache.set(key, ru);
-        if (siteTranslationCache.size > 800) {
-          const firstKey = siteTranslationCache.keys().next().value;
-          if (firstKey !== undefined) siteTranslationCache.delete(firstKey);
+    let firstError = null;
+    let chunkCursor = 0;
+    const runChunk = async () => {
+      while (!job.aborted && !firstError) {
+        const chunkIndex = chunkCursor++;
+        if (chunkIndex >= chunks.length) return;
+        const chunk = chunks[chunkIndex];
+        let response;
+        try {
+          response = await sendMessage({
+            type: 'mt-site-translate',
+            items: chunk.map((text, i) => ({ id: 's' + i, text }))
+          }, 65_000);
+        } catch (error) {
+          if (!firstError) firstError = error;
+          return;
         }
-        for (const record of groups.get(key) || []) {
-          if (applySiteRecord(record, ru)) done++;
+        const map = new Map((response.translations || []).map(item => [item.id, item.ru]));
+        let chunkMissing = 0;
+        for (let i = 0; i < chunk.length; i++) {
+          const key = chunk[i];
+          const rawRu = map.get('s' + i);
+          if (typeof rawRu !== 'string' || !rawRu.trim()) { chunkMissing++; continue; }
+          const ru = rawRu.trim();
+          siteTranslationCache.set(key, ru);
+          if (siteTranslationCache.size > 800) {
+            const firstKey = siteTranslationCache.keys().next().value;
+            if (firstKey !== undefined) siteTranslationCache.delete(firstKey);
+          }
+          for (const record of groups.get(key) || []) {
+            if (applySiteRecord(record, ru)) done++;
+          }
         }
+        missingKeys += chunkMissing;
+        notify('Перевод сайта · ' + done + ' из ' + total + '…', 0);
       }
-      notify('Перевод сайта · ' + done + ' из ' + total + '…', 0);
-    }
+    };
+    await Promise.all(Array.from({ length: Math.min(SITE_PARALLEL, chunks.length) }, runChunk));
+    if (firstError) throw firstError;
     if (missingKeys) {
       throw new Error('Не удалось перевести часть текста сайта (' + missingKeys + '). Нажмите кнопку ещё раз, чтобы повторить.');
     }
