@@ -116,6 +116,10 @@
           harness.failNextManga = false;
           return delay(60, { error: 'Тестовый сбой перевода', code: 'test' });
         }
+        if (harness.dropNextMangaItems) {
+          harness.dropNextMangaItems = false;
+          return delay(60, { items: [], route: 'Mock dropped response' });
+        }
         const blocks = Array.isArray(message.blocks) ? message.blocks : [];
         const items = blocks.map(block => ({
           id: block.id,
@@ -126,6 +130,10 @@
       }
       case 'mt-site-translate': {
         harness.siteRequests++;
+        if (harness.dropNextSiteItems) {
+          harness.dropNextSiteItems = false;
+          return delay(80, { translations: [], route: 'Mock dropped response' });
+        }
         const items = Array.isArray(message.items) ? message.items : [];
         const translations = items.map(item => ({
           id: item.id,

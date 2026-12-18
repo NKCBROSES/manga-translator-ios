@@ -34,6 +34,8 @@ let siteSeenAttrs = new WeakMap();
 let siteAppliedAttrValues = new WeakMap();
 let siteRunning = false;
 let siteAutoStarting = false;
+let siteAutoCooldownUntil = 0;
+const siteTranslationCache = new Map();
 let siteProbeCache = { at: 0, href: '', value: false };
 const SITE_AUTO_KEY = 'mt-site-auto';
 const SITE_CJK_RE = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]/;
@@ -178,6 +180,7 @@ function makeSiteGroup(nodes) {
   const firstNode = usable.find(node => node.nodeValue.trim()) || usable[0];
   return {
     nodes: usable, firstNode, key,
+    snapshot: usable.map(node => node.nodeValue || ''),
     lead: leadMatch ? leadMatch[0] : '',
     trail: trailMatch ? trailMatch[0] : ''
   };
@@ -308,7 +311,7 @@ function collectSiteSegments(limit = Infinity) {
           if (applied === raw) continue; // unchanged translated value
           seenMap.delete(attr);
         }
-        records.push({ kind: 'attr', el, attr, key, original: raw, lead: '', trail: '' });
+        records.push({ kind: 'attr', el, attr, key, original: raw, snapshot: raw, lead: '', trail: '' });
       }
     }
   }
@@ -327,19 +330,69 @@ function siteAutoForOrigin() {
   try { return sessionStorage.getItem(SITE_AUTO_KEY) === location.origin; } catch { return false; }
 }
 
+function applySiteRecord(record, ru) {
+  if (!record || typeof ru !== 'string' || !ru.trim()) return false;
+  const value = ru.trim();
+  if (record.kind === 'attr') {
+    try {
+      if (record.el.getAttribute(record.attr) !== record.snapshot) return false; // text changed while translating
+      record.el.setAttribute(record.attr, record.lead + value + record.trail);
+      let seenMap = siteSeenAttrs.get(record.el);
+      if (!seenMap) { seenMap = new Set(); siteSeenAttrs.set(record.el, seenMap); }
+      seenMap.add(record.attr);
+      let appliedMap = siteAppliedAttrValues.get(record.el);
+      if (!appliedMap) { appliedMap = new Map(); siteAppliedAttrValues.set(record.el, appliedMap); }
+      appliedMap.set(record.attr, record.lead + value + record.trail);
+      siteRecords.push({ kind: 'attr', el: record.el, attr: record.attr, original: record.snapshot });
+      return true;
+    } catch { return false; }
+  }
+  for (let i = 0; i < record.nodes.length; i++) {
+    if ((record.nodes[i].nodeValue || '') !== record.snapshot[i]) return false; // replaced/changed meanwhile
+  }
+  const first = record.firstNode || record.nodes[0];
+  if (!first) return false;
+  const originals = record.snapshot.slice();
+  for (const node of record.nodes) node.nodeValue = '';
+  first.nodeValue = record.lead + value + record.trail;
+  for (const node of record.nodes) {
+    siteSeenNodes.add(node);
+    siteAppliedValues.set(node, node.nodeValue || '');
+  }
+  siteRecords.push({ nodes: record.nodes, originals });
+  return true;
+}
+
+/** Applies already-known translations instantly to new/changed site text. */
+function applyCachedSiteUpdates() {
+  if (!siteTranslationCache.size) return 0;
+  const records = collectSiteSegments();
+  let applied = 0;
+  for (const record of records) {
+    if (!siteTranslationCache.has(record.key)) continue;
+    if (applySiteRecord(record, siteTranslationCache.get(record.key))) applied++;
+  }
+  return applied;
+}
+
 /** Translates newly inserted / in-place-updated site text while site auto is on. */
 function scheduleAutoSiteCheck() {
   if (siteAutoStarting || busy || siteRunning || !siteAutoForOrigin()) return;
+  if (Date.now() < siteAutoCooldownUntil) return;
   if (pageMode === 'manga' || pageMode === 'novel') return;
   if (menu && !menu.hidden) return;
   if (detectPageMode()) return;
+  // Carousels/SPAs often cycle a small set of phrases: re-apply cached
+  // translations synchronously so the moving text never flashes source language
+  // again after its first translation.
+  applyCachedSiteUpdates();
   if (!siteTranslatable(true)) return;
   siteAutoStarting = true;
   startTranslation({ site: true, auto: true })
     .catch(error => traceDiag('Авто-перевод сайта: ' + ((error && error.message) || error)))
     .finally(() => {
       siteAutoStarting = false;
-      setTimeout(scheduleAutoSiteCheck, 60);
+      setTimeout(scheduleAutoSiteCheck, 50);
     });
 }
 
@@ -380,19 +433,37 @@ async function startSiteTranslation(job, options = {}) {
       if (!groups.has(record.key)) groups.set(record.key, []);
       groups.get(record.key).push(record);
     }
-    const keys = [...groups.keys()];
+    const total = records.length;
+    let done = 0;
+    // Apply already-known phrases immediately (menus, recurring carousel text).
+    const pendingKeys = [];
+    for (const key of groups.keys()) {
+      if (siteTranslationCache.has(key)) {
+        for (const record of groups.get(key)) {
+          if (applySiteRecord(record, siteTranslationCache.get(key))) done++;
+        }
+      } else {
+        pendingKeys.push(key);
+      }
+    }
+    if (!pendingKeys.length) {
+      if (!job.aborted && done > 0) {
+        siteProbeCache = { at: 0, href: '', value: false };
+        notify('Сайт переведён: ' + done + ' фрагм.', options.auto ? 1800 : 3500);
+      }
+      return;
+    }
     const chunks = [];
     let current = [], size = 0;
-    for (const key of keys) {
+    for (const key of pendingKeys) {
       if (current.length && (current.length >= 35 || size + key.length > 2000)) {
         chunks.push(current); current = []; size = 0;
       }
       current.push(key); size += key.length;
     }
     if (current.length) chunks.push(current);
-    const total = records.length;
-    let done = 0;
-    if (!options.auto) notify('Перевод сайта · 0 из ' + total + '…', 0);
+    if (!options.auto) notify('Перевод сайта · ' + done + ' из ' + total + '…', 0);
+    let missingKeys = 0;
     for (const chunk of chunks) {
       if (job.aborted) return;
       const response = await sendMessage({
@@ -402,41 +473,27 @@ async function startSiteTranslation(job, options = {}) {
       const map = new Map((response.translations || []).map(item => [item.id, item.ru]));
       for (let i = 0; i < chunk.length; i++) {
         const key = chunk[i];
-        let ru = map.get('s' + i);
-        if (!ru || !String(ru).trim()) ru = key;
-        ru = String(ru).trim();
+        const rawRu = map.get('s' + i);
+        if (typeof rawRu !== 'string' || !rawRu.trim()) { missingKeys++; continue; }
+        const ru = rawRu.trim();
+        siteTranslationCache.set(key, ru);
+        if (siteTranslationCache.size > 800) {
+          const firstKey = siteTranslationCache.keys().next().value;
+          if (firstKey !== undefined) siteTranslationCache.delete(firstKey);
+        }
         for (const record of groups.get(key) || []) {
-          if (record.kind === 'attr') {
-            const value = record.lead + ru + record.trail;
-            try { record.el.setAttribute(record.attr, value); } catch { continue; }
-            let seenMap = siteSeenAttrs.get(record.el);
-            if (!seenMap) { seenMap = new Set(); siteSeenAttrs.set(record.el, seenMap); }
-            seenMap.add(record.attr);
-            let appliedMap = siteAppliedAttrValues.get(record.el);
-            if (!appliedMap) { appliedMap = new Map(); siteAppliedAttrValues.set(record.el, appliedMap); }
-            appliedMap.set(record.attr, value);
-            siteRecords.push({ kind: 'attr', el: record.el, attr: record.attr, original: record.original });
-            done++;
-            continue;
-          }
-          const originals = record.nodes.map(node => node.nodeValue);
-          const first = record.firstNode || record.nodes[0];
-          if (!first) continue;
-          for (const node of record.nodes) node.nodeValue = '';
-          first.nodeValue = record.lead + ru + record.trail;
-          for (const node of record.nodes) {
-            siteSeenNodes.add(node);
-            siteAppliedValues.set(node, node.nodeValue || '');
-          }
-          siteRecords.push({ nodes: record.nodes, originals });
-          done++;
+          if (applySiteRecord(record, ru)) done++;
         }
       }
       notify('Перевод сайта · ' + done + ' из ' + total + '…', 0);
     }
+    if (missingKeys) {
+      throw new Error('Не удалось перевести часть текста сайта (' + missingKeys + '). Нажмите кнопку ещё раз, чтобы повторить.');
+    }
     if (!job.aborted) {
+      siteAutoCooldownUntil = 0;
       siteProbeCache = { at: 0, href: '', value: false };
-      notify('Сайт переведён: ' + done + ' фрагм. ' + (options.auto ? 'Текст сайта переводится автоматически.' : 'Изображения не тронуты.'), 4500);
+      notify('Сайт переведён: ' + done + ' фрагм. ' + (options.auto ? 'Текст сайта переводится автоматически.' : 'Изображения не тронуты.'), options.auto ? 2000 : 4500);
     }
   } finally {
     siteRunning = false;
@@ -819,12 +876,12 @@ async function translateManga(job, options = {}) {
     for (const page of prepared) {
       if (job.aborted) break;
       const items = [];
+      const missingBlocks = [];
       for (const block of page.blocks) {
         const t = translations.get(block.localId);
-        if (!t) continue;
+        if (!t || !t.ru || !String(t.ru).trim()) { missingBlocks.push(block); continue; }
         if (t.kind === 'sfx' && !settings.sfx) continue;
-        if (!t.ru || !t.ru.trim()) continue;
-        items.push({ ...block, ru: t.ru.trim(), kind: t.kind || 'speech' });
+        items.push({ ...block, ru: String(t.ru).trim(), kind: t.kind || 'speech' });
       }
       let result = { placed: 0, unplaced: [] };
       if (items.length) {
@@ -836,14 +893,20 @@ async function translateManga(job, options = {}) {
       }
       for (const item of result.unplaced || []) addUnplaced(item, page.displayNumber);
       const layoutFailed = items.length > 0 && result.placed === 0;
-      traceDiag('Стр. ' + page.displayNumber + ': размещено ' + result.placed + ' из ' + items.length + ' · в меню ' + (result.unplaced || []).length + (layoutFailed ? ' · ОШИБКА ВЁРСТКИ' : ''));
-      if (layoutFailed) {
+      const translationMissing = missingBlocks.length > 0;
+      traceDiag('Стр. ' + page.displayNumber + ': размещено ' + result.placed + ' из ' + items.length + ' · в меню ' + (result.unplaced || []).length +
+        (translationMissing ? ' · нет перевода: ' + missingBlocks.length : '') + (layoutFailed ? ' · ОШИБКА ВЁРСТКИ' : ''));
+      if (layoutFailed || translationMissing) {
         failed++;
         processed.set(page.img, {
-          src: page.source, at: Date.now(), placed: 0, unplaced: (result.unplaced || []).length,
-          total: items.length, error: 'layout'
+          src: page.source, at: Date.now(), placed: result.placed, unplaced: (result.unplaced || []).length,
+          total: items.length + missingBlocks.length, error: layoutFailed ? 'layout' : 'missing-translation'
         });
-        notify('Страница ' + page.displayNumber + ': не удалось разместить перевод. Нажмите кнопку ещё раз, чтобы повторить.', 4200);
+        if (layoutFailed) {
+          notify('Страница ' + page.displayNumber + ': не удалось разместить перевод. Нажмите кнопку ещё раз, чтобы повторить.', 4200);
+        } else if (!items.length) {
+          notify('Страница ' + page.displayNumber + ': перевод не получен. Нажмите кнопку ещё раз, чтобы повторить.', 4200);
+        }
         continue;
       }
       processed.set(page.img, {
@@ -871,9 +934,13 @@ async function translateManga(job, options = {}) {
   const jobSeconds = ((performance.now() - jobStarted) / 1000).toFixed(1);
   traceDiag('Перевод главы завершён: ' + done + ' стр. за ' + jobSeconds + ' с' + (unplacedCount ? ', реплик в меню: ' + unplacedCount : ''));
   if (auto) {
-    if (done) notify('Перевод главы · ' + done + ' из ' + total + (unplacedCount ? ' · реплик в меню: ' + unplacedCount : ''), 3500);
+    if (done || failed) notify('Перевод главы · ' + done + ' из ' + total + (failed ? ' · ошибок: ' + failed : '') + (unplacedCount ? ' · реплик в меню: ' + unplacedCount : ''), 3500);
   } else {
-    notify('Готово: ' + done + ' из ' + total + ' страниц за ' + jobSeconds + ' с' + (unplacedCount ? ' · реплик в меню: ' + unplacedCount : '') + '. Листайте дальше — новые страницы переведу сам.', 7000);
+    if (failed) {
+      notify('Готово: ' + done + ' из ' + total + ' страниц · не удалось: ' + failed + '. Нажмите кнопку ещё раз, чтобы повторить проблемные страницы.', 8000);
+    } else {
+      notify('Готово: ' + done + ' из ' + total + ' страниц за ' + jobSeconds + ' с' + (unplacedCount ? ' · реплик в меню: ' + unplacedCount : '') + '. Листайте дальше — новые страницы переведу сам.', 7000);
+    }
     if (!options.single) startFollowing();
   }
 }
@@ -1101,6 +1168,9 @@ async function startTranslation(options = {}) {
     else if (pageMode === 'manga') await translateManga(job, options);
     else await translateNovel(job);
   } catch (error) {
+    // Do not hammer the model with the same failed site chunk every 80 ms;
+    // wait before the next automatic attempt (manual retry stays immediate).
+    if (useSite) siteAutoCooldownUntil = Date.now() + 15_000;
     notify((error && error.message) || 'Не удалось выполнить перевод.', 6000);
   } finally {
     busy = false;
@@ -1153,7 +1223,8 @@ function refreshMode() {
 
 function scheduleDetect() {
   if (detectTimer) return;
-  detectTimer = setTimeout(() => { detectTimer = 0; refreshMode(); }, 250);
+  const fastSite = siteAutoForOrigin() && pageMode !== 'manga' && pageMode !== 'novel';
+  detectTimer = setTimeout(() => { detectTimer = 0; refreshMode(); }, fastSite ? 60 : 250);
 }
 
 /** Self-test of the native pipeline: renders a small image with text and asks Vision to read it. */
@@ -1306,7 +1377,17 @@ async function initContent() {
     if (location.href !== lastSeenHref) { lastSeenHref = location.href; scheduleDetect(); }
   }, 500);
   const target = document.body || document.documentElement;
-  new MutationObserver(scheduleDetect).observe(target, {
+  new MutationObserver(mutations => {
+    // Microtask fast path for carousels/tickers: apply already-known
+    // translations before the browser paints the changed text node.
+    const textChanged = mutations.some(m => m.type === 'characterData' || m.type === 'childList');
+    if (textChanged && siteAutoForOrigin() && pageMode !== 'manga' && pageMode !== 'novel' && !busy && !siteRunning) {
+      try {
+        if (siteTranslationCache.size) applyCachedSiteUpdates();
+      } catch { /* ignore */ }
+    }
+    scheduleDetect();
+  }).observe(target, {
     childList: true, subtree: true, attributes: true, characterData: true,
     attributeFilter: ['src', 'srcset', 'data-src', 'data-srcset', 'data-original', 'data-original-src', 'data-lazy', 'data-lazy-src', 'data-lazy-srcset', 'data-url', 'data-image', 'data-full', 'data-page']
   });

@@ -420,6 +420,32 @@ test('background: custom sites are stored/merged into config and site translatio
   assert.equal(removed.sites.some(site => site.domain === 'example.org'), false);
 });
 
+test('background: omitted site strings are reported missing, not silently returned as source', async () => {
+  const bg = createSandbox();
+  bg.setFetch(async (url, options) => {
+    if (String(url).includes('remote/config.json')) return new Response('{}', { status: 500 });
+    if (String(url).includes('api.groq.com')) {
+      const body = JSON.parse(options.body);
+      const prompt = body.messages[0].content;
+      const marker = 'СТРОКИ (JSON):\n';
+      const start = prompt.indexOf(marker) + marker.length;
+      const items = JSON.parse(prompt.slice(start)).items;
+      // The model drops the second fragment completely.
+      const translations = items.filter(item => item.text !== 'ОПУЩЕНО').map(item => ({ id: item.id, ru: 'RU: ' + item.text }));
+      return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ translations }) }, finish_reason: 'stop' }] }), {
+        status: 200, headers: { 'content-type': 'application/json' }
+      });
+    }
+    return new Response('{}', { status: 500 });
+  });
+  await bg.send({ type: 'mt-key-add', provider: 'groq', key: 'gsk_fake_key_site_missing_12345' });
+  const result = await bg.send({
+    type: 'mt-site-translate', items: [{ id: 'ok', text: 'Читать' }, { id: 'lost', text: 'ОПУЩЕНО' }]
+  });
+  assert.equal(result.translations.find(item => item.id === 'ok')?.ru, 'RU: Читать');
+  assert.equal(result.translations.some(item => item.id === 'lost'), false, 'omitted text is not marked as translated');
+});
+
 test('background: errors are reported clearly (no keys, auth failure, native OCR)', async () => {
   const bg = createSandbox();
   await assert.rejects(bg.send({

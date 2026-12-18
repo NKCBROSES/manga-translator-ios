@@ -1773,7 +1773,7 @@ async function translateSiteBatch(batch, depth = 0) {
   if (remaining.length && found.size === 0) {
     throw Object.assign(new Error('Сервис не перевёл строки сайта.'), { code: 'response-format' });
   }
-  const items = batch.map(item => ({ id: item.id, ru: found.get(item.id) || item.text }));
+  const items = batch.filter(item => found.has(item.id)).map(item => ({ id: item.id, ru: found.get(item.id) }));
   return { items, route: response.routeLabel || '' };
 }
 
@@ -1823,7 +1823,10 @@ async function handleSiteTranslate(msg) {
   if (keys.length > 1500) for (const key of keys.slice(0, keys.length - 1500)) delete cache[key];
   await browser.storage.local.set({ [STORE_SITE_CACHE]: cache }).catch(() => {});
   return {
-    translations: items.map(item => ({ id: item.id, ru: results.get(item.id) || item.text })),
+    // Missing items are omitted (not replaced with source) so the content
+    // script can report the failure and retry instead of leaving Chinese text
+    // marked as translated.
+    translations: items.filter(item => results.has(item.id)).map(item => ({ id: item.id, ru: results.get(item.id) })),
     route
   };
 }
