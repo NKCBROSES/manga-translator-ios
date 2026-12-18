@@ -2813,15 +2813,16 @@ async function translateManga(job, options = {}) {
   const seriesTitle = comicSeriesTitle(document.title) || document.title || DOMAIN;
   const chapterTitle = String(document.title || '').trim().slice(0, 180);
   requestSeriesProfile(seriesKey, seriesTitle, chapterTitle);
-  // Start with one page so the very first frame appears in seconds, then
-  // 2/4/8 and finally 10-page batches: fewer model round-trips and more
-  // chapter context per request (the background worker still caps each model
-  // call at 48 blocks / 2600 characters and retries omitted blocks once).
-  const BATCH_PLAN = [1, 2, 4, 8];
+  // Start with one page so the very first frame appears in seconds, then grow
+  // quickly to big batches (1 → 4 → 12 → 28 → 48 pages): fewer model
+  // round-trips, more chapter context per request and fewer repeated system
+  // prompts (the background worker caps one call at 80 blocks / 5000 chars and
+  // retries omitted blocks once).
+  const BATCH_PLAN = [1, 4, 12, 28, 48];
+  const batchSizeAt = index => index < BATCH_PLAN.length ? BATCH_PLAN[index] : 48;
   let firstLogSent = false;
-  const batchSizeAt = index => index < BATCH_PLAN.length ? BATCH_PLAN[index] : 10;
-  const PREP_CONCURRENCY = 2;
-  const PREP_LOOKAHEAD = 10;
+  const PREP_CONCURRENCY = 3;
+  const PREP_LOOKAHEAD = 18;
   // Page preparation (image download, OCR, bubble detection) runs in a small
   // background pool: the next pages are already ready while the model translates
   // the current batch, so OCR no longer adds waiting time between batches.

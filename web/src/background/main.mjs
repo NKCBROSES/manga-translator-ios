@@ -159,7 +159,8 @@ async function refreshRemoteConfig(force = false) {
       const data = await browser.storage.local.get(STORE_REMOTE_CONFIG);
       const saved = data[STORE_REMOTE_CONFIG];
       const fetchedAt = saved && Number(saved.fetchedAt) || 0;
-      if (!force && fetchedAt && Date.now() - fetchedAt < REMOTE_CONFIG_TTL_MS) {
+      const currentVersion = browser.runtime.getManifest().version;
+      if (!force && saved && saved.version === currentVersion && fetchedAt && Date.now() - fetchedAt < REMOTE_CONFIG_TTL_MS) {
         remoteConfig = sanitizeRemoteConfig(saved && saved.config);
         applyProviderOverrides(remoteConfig.providers);
         return remoteConfig;
@@ -175,7 +176,7 @@ async function refreshRemoteConfig(force = false) {
       const next = sanitizeRemoteConfig(raw);
       remoteConfig = next;
       applyProviderOverrides(next.providers);
-      await browser.storage.local.set({ [STORE_REMOTE_CONFIG]: { fetchedAt: Date.now(), config: next } });
+      await browser.storage.local.set({ [STORE_REMOTE_CONFIG]: { fetchedAt: Date.now(), version: browser.runtime.getManifest().version, config: next } });
     } catch {
       if (!remoteConfig) {
         try {
@@ -304,6 +305,7 @@ async function callModelWithFallback(prompt, maxTokens) {
     throw Object.assign(new Error('Не добавлено ни одного API-ключа. Нажмите значок расширения рядом с адресной строкой Safari → «Ключи API».'), { code: 'no-keys' });
   }
   const errors = [];
+  const truncatedKeys = [];
   let truncated = false;
   for (let attempt = 0; attempt < 2; attempt++) {
     const now = Date.now();
@@ -321,7 +323,10 @@ async function callModelWithFallback(prompt, maxTokens) {
       const label = providerName + ' · ' + route.model;
       attempted++;
       try {
-        const result = await callProvider(route, prompt, maxTokens);
+        const result = await callProvider(route, prompt, maxTokens, { timeoutMs: 50_000 });
+        // Keys that rejected this request as too large are skipped for the
+        // next batches (they stay eligible if this was the only working route).
+        for (const keyId of truncatedKeys) cooldowns.set(keyId, Date.now() + 90_000);
         preferredKeyId = meta.id;
         return { ...result, routeLabel: label, provider: meta.provider, keyId: meta.id };
       } catch (error) {
@@ -332,11 +337,11 @@ async function callModelWithFallback(prompt, maxTokens) {
         }
         if (error.status === 413 || error.code === 'truncated') {
           // This model/key cannot take a request of this size (for example Groq's
-          // free tokens-per-minute cap). Other providers have different limits, so
-          // keep trying them; skip this key for a while to avoid paying for the
-          // same rejection on every following batch.
+          // free tokens-per-minute cap). Keep trying other providers; only apply
+          // a cooldown if a different provider succeeds (so the chunk-splitting
+          // fallback can still retry this key when every provider was too small).
           truncated = true;
-          cooldowns.set(meta.id, Date.now() + 90_000);
+          truncatedKeys.push(meta.id);
           errors.push(label + ': запрос слишком большой для этой модели/тарифа');
           continue;
         }
@@ -488,10 +493,16 @@ async function handleTranslateBatch(msg) {
     if (parsed.update.overallSummary) finalUpdate.overallSummary = parsed.update.overallSummary;
     if (parsed.update.styleNotes) finalUpdate.styleNotes = parsed.update.styleNotes;
     let chunkItems = parsed.items;
-    if (chunkItems.some(item => MACHINE_STYLE_RE.test(item.ru || ''))) {
+    const flagged = chunkItems.filter(item => MACHINE_STYLE_RE.test(item.ru || ''));
+    if (flagged.length) {
       try {
-        const edited = await editLiteraryChunk(chunkItems, chunk, profileText);
-        if (edited.every(item => item && item.ru)) chunkItems = edited;
+        // Edit only the machine-sounding fragments, not the whole batch.
+        const editedFlagged = await editLiteraryChunk(flagged, chunk, profileText);
+        const editedById = new Map(editedFlagged.map(item => [item.id, item]));
+        chunkItems = chunkItems.map(item => {
+          const next = editedById.get(item.id);
+          return next && next.ru ? { ...item, ru: next.ru, kind: next.kind || item.kind } : item;
+        });
       } catch { /* keep the draft if the editor pass fails */ }
     }
     collected.push(...chunkItems);

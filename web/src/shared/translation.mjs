@@ -2,7 +2,7 @@
 
 import { extractJsonObject, charCount } from './util.mjs';
 
-export const CHUNK_DEFAULTS = { maxChars: 2600, maxBlocks: 48 };
+export const CHUNK_DEFAULTS = { maxChars: 5000, maxBlocks: 80 };
 
 const KINDS = new Set(['speech', 'caption', 'title', 'label', 'sfx']);
 
@@ -319,5 +319,5 @@ export function profileForPrompt(profile) {
     lines.push('- Персонажи: ' + profile.characters.slice(0, 30)
       .map(ch => ch.source + ' → ' + ch.ru + (ch.gender ? ' [' + (g[ch.gender] || ch.gender) + ']' : '') + (ch.note ? ' — ' + ch.note : '')).join('; '));
   }
-  return lines.join('\n').slice(0, 7000);
+  return lines.join('\n').slice(0, 5200);
 }
