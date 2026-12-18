@@ -49,11 +49,14 @@ const READER_SELECTORS = {
   'mangapill.com': 'picture img[alt*=" Page "]',
   'mangadex.org': '.container-chapter-reader img',
   'asuracomic.net': '#readerarea img',
-  'asurascans.com': '#readerarea img'
+  'asurascans.com': '#readerarea img',
+  'mangaread.org': '.reading-content img,img.wp-manga-chapter-img',
+  'www.mangaread.org': '.reading-content img,img.wp-manga-chapter-img'
 };
 const BUILTIN_READER_SELECTOR = READER_SELECTORS[DOMAIN] || READER_SELECTORS[DOMAIN.split('.').slice(-2).join('.')] || '';
 const BASE_MANGA_SELECTOR =
-  '#_imageList img,#readerarea img,#reader img,.reading-content img,.chapter-images img,.reader-image img,#viewer img,.viewer_img img,.chapter-content img,.container-chapter-reader img,[data-testid*="page"] img,.page-break img';
+  '#_imageList img,#readerarea img,#reader img,.reading-content img,.chapter-images img,.reader-image img,#viewer img,.viewer_img img,.chapter-content img,.container-chapter-reader img,[data-testid*="page"] img,.page-break img,' +
+  'img.wp-manga-chapter-img,img[data-image-paged],[class*="reader"] img,[id*="reader"] img,[class*="chapter"] img,[id*="chapter"] img,[class*="viewer"] img,[id*="viewer"] img';
 const BASE_NOVEL_SELECTOR = '#chapter-content,#chapterContent,#chaptercontent,#chapter-text,#chr-content,.chr-c,.chapter-content,.chapter_content,.chapter-inner,.chapter-text,.reading-content,.reading-area,.chapter-body,.reader-content,.text-left.w-full,.episode-content,.widget-episodeBody,#novel_honbun,.p-novel__text,.showtxt,.fr-view,main article,article';
 // Overridable from remote/config.json without reinstalling the app.
 let READER_SELECTOR = BUILTIN_READER_SELECTOR;
@@ -90,7 +93,11 @@ const INN_CHAPTER = /^\/\d{4}\/\d{2}\/\d{2}\/(?:rw)?\d[\w.-]*\/?$/i;
 function chapterDetected() {
   const route = chapterAddress(location.href);
   if (route !== false) return Boolean(route) || headingChapterTitle();
-  return headingChapterTitle();
+  if (headingChapterTitle()) return true;
+  // Paginated readers often put the chapter number only in <title> or use
+  // arbitrary URLs; also accept a clear reader container with a page image.
+  if (/(?:\bchapter|\bepisode|\bch\.?|\bvol(?:ume)?)[-_.:#\s]*\d+/i.test(document.title || '')) return true;
+  return Boolean(document.querySelector('.wp-manga-chapter-img,[data-image-paged],.reading-content,.chapter-images,.container-chapter-reader,[id*="reader"] img,[class*="reader"] img'));
 }
 
 function headingChapterTitle() {
@@ -135,9 +142,11 @@ function comicImages(includePending = false) {
   const strong = collect(document.querySelectorAll(selector), includePending);
   if (strong.length || pepper || READER_SELECTOR) return strong;
   const fallback = CATALOG_MANGA
-    ? 'main img,article img,img[data-src],img[alt*="page" i],img[alt*="chapter" i]'
-    : 'main img,article img,img[data-src]';
-  return collect(document.querySelectorAll(fallback), includePending).filter(img => !img.closest('a') || Boolean(img.closest('main,article,[role=main]')));
+    ? 'main img,article img,img[data-src],img[data-srcset],img[alt*="page" i],img[alt*="chapter" i]'
+    : 'main img,article img,img[data-src],img[data-srcset]';
+  // Do not reject pages wrapped in navigation links: paginated readers often
+  // put the single page image inside <a> (previous/next page overlay).
+  return collect(document.querySelectorAll(fallback), includePending);
 }
 
 function prose() {

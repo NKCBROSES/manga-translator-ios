@@ -516,11 +516,14 @@ const READER_SELECTORS = {
   'mangapill.com': 'picture img[alt*=" Page "]',
   'mangadex.org': '.container-chapter-reader img',
   'asuracomic.net': '#readerarea img',
-  'asurascans.com': '#readerarea img'
+  'asurascans.com': '#readerarea img',
+  'mangaread.org': '.reading-content img,img.wp-manga-chapter-img',
+  'www.mangaread.org': '.reading-content img,img.wp-manga-chapter-img'
 };
 const BUILTIN_READER_SELECTOR = READER_SELECTORS[DOMAIN] || READER_SELECTORS[DOMAIN.split('.').slice(-2).join('.')] || '';
 const BASE_MANGA_SELECTOR =
-  '#_imageList img,#readerarea img,#reader img,.reading-content img,.chapter-images img,.reader-image img,#viewer img,.viewer_img img,.chapter-content img,.container-chapter-reader img,[data-testid*="page"] img,.page-break img';
+  '#_imageList img,#readerarea img,#reader img,.reading-content img,.chapter-images img,.reader-image img,#viewer img,.viewer_img img,.chapter-content img,.container-chapter-reader img,[data-testid*="page"] img,.page-break img,' +
+  'img.wp-manga-chapter-img,img[data-image-paged],[class*="reader"] img,[id*="reader"] img,[class*="chapter"] img,[id*="chapter"] img,[class*="viewer"] img,[id*="viewer"] img';
 const BASE_NOVEL_SELECTOR = '#chapter-content,#chapterContent,#chaptercontent,#chapter-text,#chr-content,.chr-c,.chapter-content,.chapter_content,.chapter-inner,.chapter-text,.reading-content,.reading-area,.chapter-body,.reader-content,.text-left.w-full,.episode-content,.widget-episodeBody,#novel_honbun,.p-novel__text,.showtxt,.fr-view,main article,article';
 // Overridable from remote/config.json without reinstalling the app.
 let READER_SELECTOR = BUILTIN_READER_SELECTOR;
@@ -557,7 +560,11 @@ const INN_CHAPTER = /^\/\d{4}\/\d{2}\/\d{2}\/(?:rw)?\d[\w.-]*\/?$/i;
 function chapterDetected() {
   const route = chapterAddress(location.href);
   if (route !== false) return Boolean(route) || headingChapterTitle();
-  return headingChapterTitle();
+  if (headingChapterTitle()) return true;
+  // Paginated readers often put the chapter number only in <title> or use
+  // arbitrary URLs; also accept a clear reader container with a page image.
+  if (/(?:\bchapter|\bepisode|\bch\.?|\bvol(?:ume)?)[-_.:#\s]*\d+/i.test(document.title || '')) return true;
+  return Boolean(document.querySelector('.wp-manga-chapter-img,[data-image-paged],.reading-content,.chapter-images,.container-chapter-reader,[id*="reader"] img,[class*="reader"] img'));
 }
 
 function headingChapterTitle() {
@@ -602,9 +609,11 @@ function comicImages(includePending = false) {
   const strong = collect(document.querySelectorAll(selector), includePending);
   if (strong.length || pepper || READER_SELECTOR) return strong;
   const fallback = CATALOG_MANGA
-    ? 'main img,article img,img[data-src],img[alt*="page" i],img[alt*="chapter" i]'
-    : 'main img,article img,img[data-src]';
-  return collect(document.querySelectorAll(fallback), includePending).filter(img => !img.closest('a') || Boolean(img.closest('main,article,[role=main]')));
+    ? 'main img,article img,img[data-src],img[data-srcset],img[alt*="page" i],img[alt*="chapter" i]'
+    : 'main img,article img,img[data-src],img[data-srcset]';
+  // Do not reject pages wrapped in navigation links: paginated readers often
+  // put the single page image inside <a> (previous/next page overlay).
+  return collect(document.querySelectorAll(fallback), includePending);
 }
 
 function prose() {
@@ -2515,12 +2524,11 @@ function addUnplaced(item, pageNumber) {
 
 async function translateManga(job, options = {}) {
   const auto = Boolean(options.auto);
-  if (!auto && !options.single) {
-    // A manual tap retries pages that previously failed and cleans up detached nodes.
-    for (const [img, record] of [...processed]) {
-      if (!img.isConnected) processed.delete(img);
-      else if (record && record.error) processed.delete(img);
-    }
+  // Drop detached page nodes in all modes (important for paginated readers that
+  // replace the single <img> on every page turn).
+  for (const [img, record] of [...processed]) {
+    if (!img.isConnected) processed.delete(img);
+    else if (!auto && !options.single && record && record.error) processed.delete(img);
   }
   const all = comicImages(true);
   if (!all.length) {
@@ -2740,11 +2748,30 @@ async function translateManga(job, options = {}) {
 // Auto-follow: while the reader scrolls, lazy-loaded pages are translated
 // automatically without another tap.
 
+/** Chapter URL without page suffix/query, so flipping pages stays in one chapter. */
+function chapterIdentity(href) {
+  try {
+    const u = new URL(href, location.href);
+    let path = u.pathname
+      .replace(/\/p\/\d+\/?$/i, '/')
+      .replace(/\/page\/\d+\/?$/i, '/')
+      .replace(/\/+$/, '');
+    const keep = [...u.searchParams.entries()]
+      .filter(([key]) => !/^(?:page|p|style|manga-paged|amppaged|nav)$/i.test(key))
+      .sort((a, b) => a[0].localeCompare(b[0]));
+    return u.hostname + path + (keep.length ? '?' + keep.map(([k, v]) => k + '=' + v).join('&') : '');
+  } catch { return String(href || ''); }
+}
+
+const AUTO_CHAPTER_KEY = 'mt-auto-chapter-v2';
+let followStarting = false;
+
 function startFollowing() {
   autoFollow = true;
-  lastChapterHref = location.href;
+  lastChapterHref = chapterIdentity(location.href);
+  try { sessionStorage.setItem(AUTO_CHAPTER_KEY, lastChapterHref); } catch { /* ignore */ }
   clearInterval(followTimer);
-  followTimer = setInterval(followTick, 1500);
+  followTimer = setInterval(followTick, 700);
   traceDiag('Авто-перевод включён');
 }
 
@@ -2752,12 +2779,13 @@ function stopFollowing() {
   if (followTimer) clearInterval(followTimer);
   followTimer = 0;
   autoFollow = false;
+  try { sessionStorage.removeItem(AUTO_CHAPTER_KEY); } catch { /* ignore */ }
 }
 
 function followTick() {
   if (!autoFollow) return;
-  if (location.href !== lastChapterHref) { stopFollowing(); return; }
-  if (busy || !menu || !menu.hidden) return;
+  if (chapterIdentity(location.href) !== lastChapterHref) { stopFollowing(); return; }
+  if (busy || followStarting || !menu || !menu.hidden) return;
   if (pageMode !== 'manga') {
     pageMode = detectPageMode();
     if (pageMode !== 'manga') return;
@@ -2765,7 +2793,10 @@ function followTick() {
   const freshlyLoaded = comicImages(false).some(img =>
     img.isConnected && img.naturalWidth > 0 && processed.get(img)?.src !== (img.currentSrc || img.src));
   if (!freshlyLoaded) return;
-  startTranslation({ auto: true }).catch(error => traceDiag('Авто-перевод: ' + ((error && error.message) || error)));
+  followStarting = true;
+  startTranslation({ auto: true })
+    .catch(error => traceDiag('Авто-перевод: ' + ((error && error.message) || error)))
+    .finally(() => { followStarting = false; });
 }
 
 // ---------------------------------------------------------------------------
@@ -2959,6 +2990,9 @@ function refreshMode() {
     // Build the series profile (Wikipedia + model genre/term knowledge) while
     // the reader is still on the page, so the first translation already uses it.
     requestSeriesProfile();
+    // Paginated readers change <img src> / URL without scrolling: react to
+    // DOM mutations immediately instead of waiting for the timer tick.
+    if (autoFollow) followTick();
   } else {
     button.hidden = true;
     if (menu && !menu.hidden) closeMenu();
@@ -3090,6 +3124,15 @@ async function initContent() {
   } catch (error) { traceDiag('Удалённый конфиг: ошибка · ' + ((error && error.message) || error)); }
   await loadPosition();
   refreshMode();
+  try {
+    const savedAuto = sessionStorage.getItem(AUTO_CHAPTER_KEY);
+    if (savedAuto && pageMode === 'manga' && !autoFollow && savedAuto === chapterIdentity(location.href)) {
+      // Paginated site with full page reloads: keep translating the next page
+      // automatically when the reader turns the page inside the same chapter.
+      startFollowing();
+      traceDiag('Авто-перевод восстановлен после перелистывания');
+    }
+  } catch { /* ignore */ }
   traceDiag('Режим страницы: ' + (pageMode || 'глава не найдена'));
   bindButton();
   addEventListener('resize', placeButton);

@@ -1072,6 +1072,9 @@ const STORE_SETTINGS = 'mt-settings';
 const STORE_MEMORY_PREFIX = 'mt-memory:';
 const STORE_PROFILE_PREFIX = 'mt-profile:';
 const pendingProfiles = new Map();
+// Translation quality/speed priority: Gemini Flash with LOW thinking is fast
+// and handles Russian literary style best; Groq is the fast fallback, etc.
+const PROVIDER_PRIORITY = { gemini: 0, groq: 1, openrouter: 2, cloudflare: 3, cohere: 4 };
 const DEFAULT_SETTINGS = { sourceLanguage: 'auto', sfx: false };
 
 const keySecretCache = new Map();
@@ -1282,8 +1285,14 @@ async function listKeyAccountIds() {
 
 async function callModelWithFallback(prompt, maxTokens) {
   const available = (await loadKeysMeta()).filter(meta => meta && meta.enabled !== false && PROVIDERS[meta.provider]);
-  const preferred = preferredKeyId ? available.find(meta => meta.id === preferredKeyId) : null;
-  const metas = preferred ? [preferred, ...available.filter(meta => meta.id !== preferredKeyId)] : available;
+  const ranked = available.map((meta, index) => ({ meta, index })).sort((a, b) => {
+    const rank = (PROVIDER_PRIORITY[a.meta.provider] ?? 9) - (PROVIDER_PRIORITY[b.meta.provider] ?? 9);
+    if (rank) return rank;
+    const pref = (a.meta.id === preferredKeyId ? 0 : 1) - (b.meta.id === preferredKeyId ? 0 : 1);
+    if (pref) return pref;
+    return a.index - b.index;
+  });
+  const metas = ranked.map(entry => entry.meta);
   if (!metas.length) {
     throw Object.assign(new Error('Не добавлено ни одного API-ключа. Нажмите значок расширения рядом с адресной строкой Safari → «Ключи API».'), { code: 'no-keys' });
   }
@@ -1317,10 +1326,17 @@ async function callModelWithFallback(prompt, maxTokens) {
         if (error.status === 413 || error.code === 'truncated') {
           // This model/key cannot take a request of this size (for example Groq's
           // free tokens-per-minute cap). Other providers have different limits, so
-          // keep trying them; report "too large" only if nobody succeeds.
+          // keep trying them; skip this key for a while to avoid paying for the
+          // same rejection on every following batch.
           truncated = true;
+          cooldowns.set(meta.id, Date.now() + 90_000);
           errors.push(label + ': запрос слишком большой для этой модели/тарифа');
           continue;
+        }
+        if (error.status === 401 || error.status === 402 || error.status === 403 || error.status === 404) {
+          cooldowns.set(meta.id, Date.now() + 10 * 60_000);
+        } else if (error.status >= 500 || error.code === 'timeout') {
+          cooldowns.set(meta.id, Date.now() + 8_000);
         }
         errors.push(label + ': ' + (error.message || 'ошибка запроса'));
       }
@@ -1346,6 +1362,45 @@ async function callModelWithFallback(prompt, maxTokens) {
 
 // ---------------------------------------------------------------------------
 // Translation batch
+
+// Drafts containing these markers are sent through one extra literary editor
+// pass (systemic anti-machine-translation gate, not a single-phrase fix).
+const MACHINE_STYLE_RE = /функционир|осуществля|эссенци|производящ|сбор(?:а|у|ом)?\s+(?:огня|энергии|ци|сил)|перестают\s+функционир|перестаёт\s+функционир|перестал[аи]?\s+функционир|являет(?:ся|ются)\s+(?:человек|существо|он|она|они|это)|(?:^|[^а-яё])данн(?:ый|ая|ое|ые)(?:[^а-яё]|$)/i;
+
+function buildLiteraryEditPrompt(items, chunk, profileText) {
+  const sourceById = new Map(chunk.map(block => [block.id, block.text]));
+  const drafts = items.map(item => ({
+    id: item.id,
+    original: sourceById.get(item.id) || '',
+    draft: item.ru,
+    kind: item.kind || 'speech'
+  }));
+  const parts = [
+    [
+      'Ты — старший литературный редактор русского издания манги, манхвы, маньхуа и веб-новелл. Перед тобой черновые переводы реплик. Перепиши их так, чтобы они звучали как живой литературный русский в профессиональном издании, а не как машинный перевод.',
+      'Главное: переводи по смыслу и контексту сцены, а не пословно. Убирай кальки с английского, канцеляризмы, отглагольные существительные, лишние местоимения и связки. Если черновик звучит машинно — перепиши всю фразу естественно, сохранив смысл, эмоции, тон, имена и термины.',
+      'Запрещённые машинные обороты: «функционировать» о человеке, теле, энергии, душе, организме (по смыслу — «работать», «действовать», «жить», «угасать», «терять силу»), «осуществлять», «производить», «является» вместо «это/—», «данный», «в рамках», «с целью», «эссенция» вместо «сущность», «сбор огня/энергии/ци» вместо «собирать/накапливать огонь/энергию/ци», «искра» там, где по смыслу не искра. Это примеры принципа: любая неестественная калька заменяется живой русской формулировкой.',
+      'Сохраняй краткость для облачков: реплика должна легко помещаться в то же облачко. Не добавляй пояснений от себя, не пересказывай, не меняй факты. Сохрани id и kind.',
+      'Верни только валидный JSON без markdown: {"translations":[{"id":"...","ru":"...","kind":"..."}]}'
+    ].join('\n')
+  ];
+  if (profileText) parts.push(profileText);
+  parts.push('ЧЕРНОВИКИ ДЛЯ РЕДАКТУРЫ (JSON):\n' + JSON.stringify({ replicas: drafts }));
+  return parts.join('\n\n');
+}
+
+async function editLiteraryChunk(items, chunk, profileText) {
+  const prompt = buildLiteraryEditPrompt(items, chunk, profileText);
+  const chars = items.reduce((sum, item) => sum + String(item.ru || '').length, 0);
+  const maxTokens = Math.min(4096, Math.max(700, Math.ceil(chars * 0.75 + items.length * 22 + 260)));
+  const response = await callModelWithFallback(prompt, maxTokens);
+  const parsed = parseTranslationResponse(response.text, items.map(item => ({ id: item.id, text: '' })));
+  const edited = new Map(parsed.items.map(item => [item.id, item]));
+  return items.map(item => {
+    const next = edited.get(item.id);
+    return next && next.ru ? { ...item, ru: next.ru, kind: next.kind || item.kind } : item;
+  });
+}
 
 async function handleTranslateBatch(msg) {
   const blocks = (Array.isArray(msg.blocks) ? msg.blocks : [])
@@ -1425,7 +1480,14 @@ async function handleTranslateBatch(msg) {
     if (parsed.update.chapterSummary) finalUpdate.chapterSummary = parsed.update.chapterSummary;
     if (parsed.update.overallSummary) finalUpdate.overallSummary = parsed.update.overallSummary;
     if (parsed.update.styleNotes) finalUpdate.styleNotes = parsed.update.styleNotes;
-    collected.push(...parsed.items);
+    let chunkItems = parsed.items;
+    if (chunkItems.some(item => MACHINE_STYLE_RE.test(item.ru || ''))) {
+      try {
+        const edited = await editLiteraryChunk(chunkItems, chunk, profileText);
+        if (edited.every(item => item && item.ru)) chunkItems = edited;
+      } catch { /* keep the draft if the editor pass fails */ }
+    }
+    collected.push(...chunkItems);
     if (parsed.missing.length && depth < 3) {
       // Retry all omitted blocks in one request instead of one request per block.
       try {

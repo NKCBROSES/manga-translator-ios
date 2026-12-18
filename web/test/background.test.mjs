@@ -346,21 +346,21 @@ test('background: HTTP 413 from one provider falls back to the next provider', a
   bg.setFetch(async (url, options) => {
     calls.push(String(url));
     if (String(url).includes('remote/config.json')) return new Response('{}', { status: 500 });
-    if (String(url).includes('api.groq.com')) {
+    if (String(url).includes('generativelanguage.googleapis.com')) {
       return new Response(JSON.stringify({ error: { message: 'Request too large: Limit 8000, Requested 12000 tokens per minute' } }), {
         status: 429, headers: { 'content-type': 'application/json' }
       });
     }
-    // Gemini answer built from the blocks in the prompt.
+    // Groq answer built from the blocks in the prompt.
     const body = JSON.parse(options.body);
-    const prompt = body.contents[0].parts[0].text;
+    const prompt = body.messages[0].content;
     const marker = 'БЛОКИ ДЛЯ ПЕРЕВОДА (JSON):\n';
     const start = prompt.indexOf(marker) + marker.length;
     const end = prompt.indexOf('\n\nФормат ответа', start);
     const payload = JSON.parse(prompt.slice(start, end));
-    const translations = payload.blocks.map(block => ({ id: block.id, ru: 'ГУГЛ: ' + block.text, kind: 'speech' }));
+    const translations = payload.blocks.map(block => ({ id: block.id, ru: 'ГРОК: ' + block.text, kind: 'speech' }));
     const answer = JSON.stringify({ translations, newNames: [], newTerms: [], chapterSummary: 'ok', overallSummary: '' });
-    return new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text: answer }] }, finishReason: 'STOP' }] }), {
+    return new Response(JSON.stringify({ choices: [{ message: { content: answer }, finish_reason: 'stop' }] }), {
       status: 200, headers: { 'content-type': 'application/json' }
     });
   });
@@ -370,10 +370,10 @@ test('background: HTTP 413 from one provider falls back to the next provider', a
     type: 'mt-translate-batch', mode: 'manga', seriesKey: 'manga:example.org:fallback', seriesTitle: 'FB',
     blocks: [{ id: '0:0', text: 'Hello' }], sourceLanguage: 'English'
   });
-  assert.equal(result.items[0].ru, 'ГУГЛ: Hello');
-  assert.match(result.route, /Google Gemini/);
-  assert.ok(calls.some(url => url.includes('api.groq.com')), 'Groq was tried first');
-  assert.ok(calls.some(url => url.includes('generativelanguage.googleapis.com')), 'Gemini was tried after Groq 413');
+  assert.equal(result.items[0].ru, 'ГРОК: Hello');
+  assert.match(result.route, /Groq/);
+  assert.ok(calls.some(url => url.includes('generativelanguage.googleapis.com')), 'Gemini was tried first');
+  assert.ok(calls.some(url => url.includes('api.groq.com')), 'Groq was tried after Gemini 413');
 });
 
 test('background: errors are reported clearly (no keys, auth failure, native OCR)', async () => {
