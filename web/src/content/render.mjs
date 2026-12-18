@@ -111,8 +111,14 @@ export function fitText(ctx, options) {
         return { line, baseline, left, right: left + width, x, anchor };
       });
       const pad = size * 0.10;
-      const fits = runs.every(run => [run.left - pad, run.right + pad].every(px => [-ascent, descent].every(dy =>
-        pointInPolygon(points, px, run.baseline + dy))));
+      const fits = runs.every(run => {
+        // Left/right-aligned captions anchor on the block edge, which is also
+        // the polygon edge: do not push the check outside of the text box.
+        const leftCheck = anchor === 'start' ? run.left + 0.01 : run.left - pad;
+        const rightCheck = anchor === 'end' ? run.right - 0.01 : run.right + pad;
+        return [leftCheck, rightCheck].every(px => [-ascent, descent].every(dy =>
+          pointInPolygon(points, px, run.baseline + dy)));
+      });
       if (fits) return { runs, fontSize: size, anchor, x };
     }
   }
@@ -227,7 +233,7 @@ function mountOverlay(img, layer, source) {
  * items: blocks enriched with { ru, kind }.
  * options: { sfx: boolean }
  */
-async function renderPageOverlay(page, items, options = {}) {
+export async function renderPageOverlay(page, items, options = {}) {
   const img = page.img;
   removeOverlay(img);
   const ctx = document.createElement('canvas').getContext('2d');

@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { planBands, mapBandLine, clusterFreeLines, joinLines, buildBlocks, dedupeBlocks } from '../src/content/pages.mjs';
 import { letteringBlocks } from '../src/content/lettering.mjs';
 import { findBubbles, enclosedInk, pointInPolygon } from '../src/content/bubbles.mjs';
-import { fitText, sourceCaps, sourceMetrics, brushLettering } from '../src/content/render.mjs';
+import { fitText, sourceCaps, sourceMetrics, brushLettering, renderPageOverlay } from '../src/content/render.mjs';
 import { serializeMarkedParagraph, tokenizeMarkedText, stripMarkers, hasFormattingTokens } from '../src/content/markup.mjs';
 
 test('long webtoon strips are split into overlapping bands', () => {
@@ -252,6 +252,134 @@ test('novel inline formatting survives translation via markers', () => {
   assert.equal(plain.hasMarkup, false);
   assert.equal(plain.text, 'Just text.');
   assert.equal(stripMarkers('⟦1⟧битый маркер'), 'битый маркер');
+});
+
+function fakeSvgNode(tag) {
+  const attrs = new Map();
+  const node = {
+    tagName: tag, attributes: attrs, children: [], style: {}, parentNode: null,
+    setAttribute(name, value) { attrs.set(name, String(value)); },
+    getAttribute(name) { return attrs.has(name) ? attrs.get(name) : null; },
+    append(...nodes) { for (const child of nodes) { if (!child) continue; child.parentNode = node; node.children.push(child); } },
+    remove() { if (node.parentNode) { const i = node.parentNode.children.indexOf(node); if (i >= 0) node.parentNode.children.splice(i, 1); } },
+    set textContent(value) { node._text = String(value); },
+    get textContent() { return node._text || ''; }
+  };
+  return node;
+}
+
+function collectSvg(node, tag, out = []) {
+  if (node.tagName === tag) out.push(node);
+  for (const child of node.children || []) collectSvg(child, tag, out);
+  return out;
+}
+
+test('page overlay renders bubbles, brush lettering and free captions in the original style', async () => {
+  const parent = fakeSvgNode('div');
+  parent.style = {};
+  parent.offsetWidth = 350; parent.offsetHeight = 567;
+  parent.clientLeft = 0; parent.clientTop = 0; parent.scrollLeft = 0; parent.scrollTop = 0;
+  parent.getBoundingClientRect = () => ({ left: 0, top: 0, width: 350, height: 567 });
+  parent.addEventListener = () => {};
+  parent.removeEventListener = () => {};
+  const ctx = fakeCanvasContext();
+  const previous = {
+    document: globalThis.document, window: globalThis.window, getComputedStyle: globalThis.getComputedStyle,
+    ResizeObserver: globalThis.ResizeObserver, requestAnimationFrame: globalThis.requestAnimationFrame,
+    cancelAnimationFrame: globalThis.cancelAnimationFrame, visible: globalThis.visible,
+    CONTENT_CONFIG: globalThis.CONTENT_CONFIG, FontFace: globalThis.FontFace, atob: globalThis.atob
+  };
+  try {
+    globalThis.document = {
+      fonts: { add() {} },
+      createElement(tag) {
+        if (tag === 'canvas') return { width: 0, height: 0, getContext: () => ctx };
+        return fakeSvgNode(String(tag));
+      },
+      createElementNS(ns, tag) { return fakeSvgNode(String(tag)); }
+    };
+    globalThis.window = { innerWidth: 390, addEventListener() {}, removeEventListener() {} };
+    globalThis.getComputedStyle = () => ({
+      display: 'block', position: 'static', borderLeftWidth: '0', borderTopWidth: '0',
+      borderRightWidth: '0', borderBottomWidth: '0', paddingLeft: '0', paddingTop: '0',
+      paddingRight: '0', paddingBottom: '0', objectFit: 'fill', objectPosition: '50% 50%'
+    });
+    globalThis.ResizeObserver = class { observe() {} disconnect() {} };
+    globalThis.requestAnimationFrame = fn => { fn(); return 1; };
+    globalThis.cancelAnimationFrame = () => {};
+    globalThis.visible = () => true;
+    globalThis.CONTENT_CONFIG = { render: { minCssPx: 12, sansFont: 'Trebuchet MS', titleFont: 'Arial' } };
+    globalThis.atob = () => 'AAAA';
+    globalThis.FontFace = class { constructor() {} load() { return Promise.resolve(this); } };
+
+    const img = {
+      naturalWidth: 900, naturalHeight: 1457, complete: true, isConnected: true,
+      currentSrc: 'https://example.org/page.jpg', src: 'https://example.org/page.jpg',
+      parentElement: parent, style: {},
+      closest: () => null,
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 350, height: 567 })
+    };
+    const items = [
+      {
+        text: 'WAIT FOR ME!', ru: 'Жди меня!', kind: 'speech',
+        lines: [{ x: 0.15, y: 0.15, w: 0.3, h: 0.025 }, { x: 0.17, y: 0.19, w: 0.26, h: 0.025 }],
+        bubble: {
+          polygon: [[0.1, 0.1], [0.5, 0.1], [0.5, 0.3], [0.1, 0.3]],
+          bbox: { x: 0.1, y: 0.1, w: 0.4, h: 0.2 }, background: '#ffffff',
+          ink: { center: [0.3, 0.2], height: 0.05, runs: [[0.15, 0.15, 0.45, 0.13]], slanted: false }
+        }
+      },
+      {
+        text: 'I thought so...', ru: 'Я так думал...', kind: 'speech',
+        lines: [{ x: 0.58, y: 0.14, w: 0.28, h: 0.02 }],
+        bubble: {
+          polygon: [[0.55, 0.1], [0.9, 0.1], [0.9, 0.26], [0.55, 0.26]],
+          bbox: { x: 0.55, y: 0.1, w: 0.35, h: 0.16 }, background: '#ffffff',
+          ink: { center: [0.72, 0.18], height: 0.03, runs: [[0.58, 0.14, 0.86, 0.17]], slanted: true }
+        }
+      },
+      {
+        text: 'MEANWHILE...', ru: 'Тем временем...', kind: 'caption', flat: true,
+        polygon: [[0.1, 0.6], [0.6, 0.6], [0.6, 0.65], [0.1, 0.65]],
+        bbox: { x: 0.1, y: 0.6, w: 0.5, h: 0.05 }, background: '#f5f5f5', inkColor: '#b22222',
+        lines: [{ x: 0.12, y: 0.61, w: 0.4, h: 0.025 }, { x: 0.12, y: 0.64, w: 0.3, h: 0.025 }]
+      },
+      {
+        text: 'BANG', ru: 'БАХ!', kind: 'speech',
+        bubble: {
+          polygon: [[0.55, 0.6], [0.9, 0.6], [0.9, 0.75], [0.55, 0.75]],
+          bbox: { x: 0.55, y: 0.6, w: 0.35, h: 0.15 }, background: '#241e1b', light: true, letters: 24,
+          ink: { center: [0.72, 0.67], height: 0.1, runs: [[0.6, 0.62, 0.85, 0.72]], slanted: false }
+        }
+      }
+    ];
+    const result = await renderPageOverlay({ img, source: img.currentSrc, index: 0, width: 900, height: 1457 }, items, { sfx: false });
+    assert.equal(result.placed, 4, 'all four blocks are typeset; unplaced: ' + JSON.stringify((result.unplaced || []).map(item => item.ru)));
+    assert.deepEqual(result.unplaced, []);
+    assert.ok(result.svg && result.svg.parentNode === parent, 'overlay is mounted on the page');
+
+    const texts = collectSvg(result.svg, 'text');
+    assert.ok(texts.length >= 4);
+    const first = texts.find(node => node.getAttribute('font-family') === 'Trebuchet MS');
+    assert.ok(first, 'normal speech uses the sans font');
+    assert.equal(texts.filter(node => node.getAttribute('font-family') === 'MT Caveat').length >= 1, true, 'slanted speech uses the embedded brush font');
+    const brush = texts.find(node => node.getAttribute('font-family') === 'MT Caveat');
+    assert.equal(brush.getAttribute('stroke'), '#161616');
+    assert.match(brush.getAttribute('paint-order'), /stroke/);
+    const caption = texts.find(node => node.getAttribute('fill') === '#b22222');
+    assert.ok(caption, 'free caption keeps its original ink colour');
+    assert.equal(caption.getAttribute('text-anchor'), 'start', 'left-aligned caption stays left-aligned');
+    assert.ok(collectSvg(result.svg, 'clipPath').length >= 1, 'original bubble lettering is erased through a clip of the balloon contour');
+    const rects = collectSvg(result.svg, 'rect');
+    assert.ok(rects.some(rect => rect.getAttribute('fill') === '#f5f5f5'), 'free caption background is erased with the sampled paper colour');
+    assert.ok(rects.some(rect => rect.getAttribute('fill') === '#241e1b'), 'lettering blocks are masked with their own background');
+    assert.ok(texts.some(node => /[А-ЯЁ]{2,}/.test(node.textContent)), 'translated caps stay uppercase');
+  } finally {
+    for (const [name, value] of Object.entries(previous)) {
+      if (value === undefined) delete globalThis[name];
+      else globalThis[name] = value;
+    }
+  }
 });
 
 test('detector port still finds a synthetic white balloon with dark lettering', () => {
