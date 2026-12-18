@@ -217,6 +217,7 @@ async function callModelWithFallback(prompt, maxTokens) {
     throw Object.assign(new Error('Не добавлено ни одного API-ключа. Нажмите значок расширения рядом с адресной строкой Safari → «Ключи API».'), { code: 'no-keys' });
   }
   const errors = [];
+  let truncated = false;
   for (let attempt = 0; attempt < 2; attempt++) {
     const now = Date.now();
     let attempted = 0;
@@ -241,11 +242,15 @@ async function callModelWithFallback(prompt, maxTokens) {
           cooldowns.set(meta.id, Date.now() + wait);
           nextWake = Math.min(nextWake, Date.now() + wait);
         }
-        errors.push(label + ': ' + (error.message || 'ошибка запроса'));
         if (error.status === 413 || error.code === 'truncated') {
-          // The same oversized request will fail on other providers too.
-          throw Object.assign(error, { code: 'truncated', details: errors });
+          // This model/key cannot take a request of this size (for example Groq's
+          // free tokens-per-minute cap). Other providers have different limits, so
+          // keep trying them; report "too large" only if nobody succeeds.
+          truncated = true;
+          errors.push(label + ': запрос слишком большой для этой модели/тарифа');
+          continue;
         }
+        errors.push(label + ': ' + (error.message || 'ошибка запроса'));
       }
     }
     if (attempted === 0 && nextWake !== Infinity && nextWake - Date.now() <= 25_000) {
@@ -256,6 +261,12 @@ async function callModelWithFallback(prompt, maxTokens) {
       throw Object.assign(new Error('Все ключи сейчас на паузе из-за лимитов API. Повторите через ' + Math.ceil((nextWake - Date.now()) / 1000) + ' с.'), { code: 'cooldown', retryAt: nextWake, details: errors });
     }
     break;
+  }
+  if (truncated && errors.every(line => line.includes('запрос слишком большой'))) {
+    throw Object.assign(
+      new Error('Запрос оказался слишком большим для всех доступных моделей и тарифов. ' + errors.slice(0, 2).join(' ')),
+      { code: 'truncated', status: 413, details: errors }
+    );
   }
   const summary = errors.slice(0, 2).join(' ');
   throw Object.assign(new Error(summary ? 'Не удалось получить перевод. ' + summary : 'Нет доступных ключей для перевода.'), { code: 'all-failed', details: errors });

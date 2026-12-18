@@ -1750,7 +1750,7 @@ async function translateManga(job, options = {}) {
   }
   const total = pending.length;
   traceDiag('Старт перевода: загружено страниц ' + total + ' из ' + all.length + (auto ? ' (авто)' : ''));
-  let done = 0, failed = 0;
+  let done = 0, failed = 0, jobLogSent = false;
   const seriesKey = seriesKeyFor({ domain: DOMAIN, pathname: location.pathname, title: document.title, mode: 'manga' });
   const seriesTitle = comicSeriesTitle(document.title) || document.title || DOMAIN;
   const chapterTitle = String(document.title || '').trim().slice(0, 180);
@@ -1805,7 +1805,10 @@ async function translateManga(job, options = {}) {
         }
         traceDiag('Текст: ошибка за ' + Math.round(performance.now() - started) + ' мс · ' + ((error && error.message) || error));
         let logUrl = '';
-        try { logUrl = await uploadLog('translate-error'); } catch (logError) { traceDiag('Отправка лога: ошибка · ' + ((logError && logError.message) || logError)); }
+        if (!jobLogSent) {
+          jobLogSent = true;
+          try { logUrl = await uploadLog('translate-error'); } catch (logError) { traceDiag('Отправка лога: ошибка · ' + ((logError && logError.message) || logError)); }
+        }
         notify(((error && error.message) || 'Ошибка перевода') + ' Страницы можно повторить нажатием кнопки.' + (logUrl ? ' Лог: ' + logUrl : ''), 8000);
         if (auto) stopFollowing();
         continue;

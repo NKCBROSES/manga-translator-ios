@@ -277,6 +277,42 @@ test('background: imports keys from old JSON/TXT files and uploads sanitized log
   assert.equal((await bg.send({ type: 'mt-boot' })).lastLogUrl, 'https://dpaste.com/ABC123');
 });
 
+test('background: HTTP 413 from one provider falls back to the next provider', async () => {
+  const bg = createSandbox();
+  const calls = [];
+  bg.setFetch(async (url, options) => {
+    calls.push(String(url));
+    if (String(url).includes('remote/config.json')) return new Response('{}', { status: 500 });
+    if (String(url).includes('api.groq.com')) {
+      return new Response(JSON.stringify({ error: { message: 'Request too large: Limit 8000, Requested 12000 tokens per minute' } }), {
+        status: 429, headers: { 'content-type': 'application/json' }
+      });
+    }
+    // Gemini answer built from the blocks in the prompt.
+    const body = JSON.parse(options.body);
+    const prompt = body.contents[0].parts[0].text;
+    const marker = 'БЛОКИ ДЛЯ ПЕРЕВОДА (JSON):\n';
+    const start = prompt.indexOf(marker) + marker.length;
+    const end = prompt.indexOf('\n\nФормат ответа', start);
+    const payload = JSON.parse(prompt.slice(start, end));
+    const translations = payload.blocks.map(block => ({ id: block.id, ru: 'ГУГЛ: ' + block.text, kind: 'speech' }));
+    const answer = JSON.stringify({ translations, newNames: [], newTerms: [], chapterSummary: 'ok', overallSummary: '' });
+    return new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text: answer }] }, finishReason: 'STOP' }] }), {
+      status: 200, headers: { 'content-type': 'application/json' }
+    });
+  });
+  await bg.send({ type: 'mt-key-add', provider: 'groq', key: 'gsk_fake_key_for_tests_123456' });
+  await bg.send({ type: 'mt-key-add', provider: 'gemini', key: 'AIzaFAKEKEYFORBACKGROUNDTEST123' });
+  const result = await bg.send({
+    type: 'mt-translate-batch', mode: 'manga', seriesKey: 'manga:example.org:fallback', seriesTitle: 'FB',
+    blocks: [{ id: '0:0', text: 'Hello' }], sourceLanguage: 'English'
+  });
+  assert.equal(result.items[0].ru, 'ГУГЛ: Hello');
+  assert.match(result.route, /Google Gemini/);
+  assert.ok(calls.some(url => url.includes('api.groq.com')), 'Groq was tried first');
+  assert.ok(calls.some(url => url.includes('generativelanguage.googleapis.com')), 'Gemini was tried after Groq 413');
+});
+
 test('background: errors are reported clearly (no keys, auth failure, native OCR)', async () => {
   const bg = createSandbox();
   await assert.rejects(bg.send({
