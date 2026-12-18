@@ -1403,7 +1403,9 @@ function maskRects(block) {
     } else if (b.ink && Array.isArray(b.ink.runs)) {
       for (const r of b.ink.runs) rects.push(r);
     }
-    if (!rects.length && Array.isArray(block.lines)) {
+    // OCR line boxes are always included too: detector rows can be partial
+    // (e.g. glow/outline splits a line), and the whole phrase must be erased.
+    if (Array.isArray(block.lines)) {
       for (const line of block.lines) rects.push([line.x, line.y, line.x + line.w, line.y + line.h]);
     }
   } else if (Array.isArray(block.lines) && block.lines.length) {
@@ -1514,61 +1516,69 @@ function attachErasePatches(sourceEl, W, H, blocks) {
         }
       };
 
-      const precise = Boolean(block.bubble && block.bubble.ink && !block.bubble.letters && !block.bubble.flatTitle);
+      // Candidate text boxes (runs + full OCR lines), then keep only pixels
+      // that really contrast with the background predicted from outside them.
+      // This works for enclosed bubbles too and catches anti-aliased text edges
+      // that a too-narrow ink run would otherwise leave as grey ghost letters.
+      const candidate = new Uint8Array(n);
+      fillRects(candidate, 3);
+      const pred = directionalBlend(orig, candidate, pw, ph, scratch);
+      const diffs = new Float32Array(n);
+      let maxDiff = 0;
+      for (let i = 0; i < n; i++) {
+        if (!candidate[i]) continue;
+        const w = pred.accW[i];
+        if (w <= 0) continue;
+        const r = orig[i * 4], g = orig[i * 4 + 1], b = orig[i * 4 + 2];
+        const d = Math.max(
+          Math.abs(r - pred.accR[i] / w),
+          Math.abs(g - pred.accG[i] / w),
+          Math.abs(b - pred.accB[i] / w)
+        );
+        diffs[i] = d;
+        if (d > maxDiff) maxDiff = d;
+      }
+      const strongThr = Math.max(32, Math.min(60, maxDiff * 0.33));
+      const weakThr = Math.max(12, Math.min(26, maxDiff * 0.09));
+      const strong = new Uint8Array(n);
+      let strongCount = 0;
+      for (let i = 0; i < n; i++) {
+        if (candidate[i] && diffs[i] >= strongThr) { strong[i] = 1; strongCount++; }
+      }
       let mask;
-      if (precise) {
-        // Pixel-precise ink runs from enclosedInk: already only glyph pixels.
-        mask = new Uint8Array(n);
-        fillRects(mask, 1);
+      if (strongCount < 4) {
+        // Very low contrast / unusual lettering: erase the whole line boxes
+        // rather than leave the original phrase overlapping the translation.
+        mask = candidate;
       } else {
-        // Candidate text boxes, then keep only pixels that really contrast
-        // with the background predicted from outside those boxes.
-        const candidate = new Uint8Array(n);
-        fillRects(candidate, 2);
-        const pred = directionalBlend(orig, candidate, pw, ph, scratch);
-        const diffs = new Float32Array(n);
-        let maxDiff = 0;
-        for (let i = 0; i < n; i++) {
-          if (!candidate[i]) continue;
-          const w = pred.accW[i];
-          if (w <= 0) continue;
-          const r = orig[i * 4], g = orig[i * 4 + 1], b = orig[i * 4 + 2];
-          const d = Math.max(
-            Math.abs(r - pred.accR[i] / w),
-            Math.abs(g - pred.accG[i] / w),
-            Math.abs(b - pred.accB[i] / w)
-          );
-          diffs[i] = d;
-          if (d > maxDiff) maxDiff = d;
-        }
-        const strongThr = Math.max(38, Math.min(68, maxDiff * 0.35));
-        const weakThr = Math.max(16, Math.min(30, maxDiff * 0.11));
-        const strong = new Uint8Array(n);
-        let strongCount = 0;
-        for (let i = 0; i < n; i++) {
-          if (candidate[i] && diffs[i] >= strongThr) { strong[i] = 1; strongCount++; }
-        }
-        if (strongCount < 4) {
-          // Low-contrast text: fall back to a tighter candidate mask.
-          mask = candidate;
-        } else {
-          const weak = new Uint8Array(n);
-          for (let i = 0; i < n; i++) if (candidate[i] && diffs[i] >= weakThr) weak[i] = 1;
-          mask = strong;
-          // Grow through weak outline/glow/anti-alias pixels only, 2 pixels max.
-          for (let pass = 0; pass < 2; pass++) {
-            const before = mask.slice();
-            for (let y = 0; y < ph; y++) for (let x = 0; x < pw; x++) {
-              const i = y * pw + x;
-              if (!before[i]) continue;
-              for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
-                if (!dx && !dy) continue;
-                const nx = x + dx, ny = y + dy;
-                if (nx < 0 || ny < 0 || nx >= pw || ny >= ph) continue;
-                const ni = ny * pw + nx;
-                if (weak[ni]) mask[ni] = 1;
-              }
+        const weak = new Uint8Array(n);
+        for (let i = 0; i < n; i++) if (candidate[i] && diffs[i] >= weakThr) weak[i] = 1;
+        mask = strong;
+        // Grow through weak outline/glow/anti-alias pixels only, 3 pixels max.
+        for (let pass = 0; pass < 3; pass++) {
+          const before = mask.slice();
+          for (let y = 0; y < ph; y++) for (let x = 0; x < pw; x++) {
+            const i = y * pw + x;
+            if (!before[i]) continue;
+            for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+              if (!dx && !dy) continue;
+              const nx = x + dx, ny = y + dy;
+              if (nx < 0 || ny < 0 || nx >= pw || ny >= ph) continue;
+              const ni = ny * pw + nx;
+              if (weak[ni]) mask[ni] = 1;
             }
+          }
+        }
+        // One extra pixel of safety around every glyph so the ring used as
+        // fill source contains only clean background, never grey text edges.
+        const before = mask.slice();
+        for (let y = 0; y < ph; y++) for (let x = 0; x < pw; x++) {
+          const i = y * pw + x;
+          if (!before[i]) continue;
+          for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+            const nx = x + dx, ny = y + dy;
+            if (nx < 0 || ny < 0 || nx >= pw || ny >= ph) continue;
+            mask[ny * pw + nx] = 1;
           }
         }
       }
