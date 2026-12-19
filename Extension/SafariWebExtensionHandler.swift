@@ -14,6 +14,7 @@ import Vision
 ///   keychain.get { account }          -> { value }
 ///   keychain.delete { account }       -> { ok }
 ///   keychain.list                     -> { accounts: [String] }
+///   uploadLog { topic, body, title }  -> { ok, status } (native POST avoids browser Origin blocks)
 final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
     private let keychainService = "com.mangatranslator.ios.keys"
 
@@ -41,6 +42,8 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
             handleKeychainDelete(message, context)
         case "keychain.list":
             handleKeychainList(context)
+        case "uploadLog":
+            handleUploadLog(message, context)
         default:
             respond(context, ["error": "unknown-message", "type": type])
         }
@@ -50,6 +53,46 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
         let response = NSExtensionItem()
         response.userInfo = [SFExtensionMessageKey: payload]
         context.completeRequest(returningItems: [response], completionHandler: nil)
+    }
+
+    // MARK: - Diagnostic log upload
+
+    /// Safari extension pages send an Origin header that ntfy.sh rejects with
+    /// HTTP 403, so automatic logs never reached the maintainer. Posting from
+    /// the native handler via URLSession sends no browser Origin and works.
+    private func handleUploadLog(_ message: [String: Any], _ context: NSExtensionContext) {
+        guard let topic = message["topic"] as? String,
+              topic.range(of: "^[A-Za-z0-9_-]{8,64}$", options: .regularExpression) != nil,
+              let body = message["body"] as? String,
+              !body.isEmpty,
+              let url = URL(string: "https://ntfy.sh/" + topic) else {
+            respond(context, ["error": "bad-upload-log"])
+            return
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 18
+        request.setValue("text/plain; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        if let title = message["title"] as? String, !title.isEmpty {
+            request.setValue(title, forHTTPHeaderField: "Title")
+        }
+        request.httpBody = String(body.prefix(60_000)).data(using: .utf8)
+        URLSession.shared.dataTask(with: request) { _, response, error in
+            if let error = error {
+                DispatchQueue.main.async {
+                    self.respond(context, ["error": "upload-failed: " + error.localizedDescription])
+                }
+                return
+            }
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            DispatchQueue.main.async {
+                if status >= 200 && status < 300 {
+                    self.respond(context, ["ok": true, "status": status])
+                } else {
+                    self.respond(context, ["error": "ntfy-http", "status": status])
+                }
+            }
+        }.resume()
     }
 
     // MARK: - Vision OCR

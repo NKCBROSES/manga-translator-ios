@@ -12,9 +12,10 @@ import vm from 'node:vm';
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const backgroundSource = readFileSync(join(ROOT, '..', 'Extension', 'Resources', 'background.js'), 'utf8');
 
-function createSandbox() {
+function createSandbox(options = {}) {
   const storage = new Map();
   const keychain = new Map();
+  const uploads = [];
   const prompts = [];
   let listener = null;
   let fetchImpl = async () => new Response('{}', { status: 500 });
@@ -26,6 +27,10 @@ function createSandbox() {
       case 'keychain.get': return { value: keychain.has(payload.account) ? keychain.get(payload.account) : null };
       case 'keychain.delete': keychain.delete(payload.account); return { ok: true };
       case 'keychain.list': return { accounts: [...keychain.keys()] };
+      case 'uploadLog':
+        if (!options.nativeUpload) return { error: 'unknown-message' };
+        uploads.push({ topic: payload.topic, title: payload.title, body: payload.body });
+        return { ok: true, status: 200 };
       case 'ocr': return { lines: [{ text: 'Hello', confidence: 0.9, x: 0.1, y: 0.1, w: 0.2, h: 0.05 }], width: 800, height: 1000 };
       default: return { error: 'unknown-message' };
     }
@@ -61,7 +66,7 @@ function createSandbox() {
   assert.ok(listener, 'background registered an onMessage listener');
 
   return {
-    storage, keychain, prompts,
+    storage, keychain, prompts, uploads,
     setFetch(fn) { fetchImpl = fn; },
     send(message) {
       return new Promise((resolve, reject) => {
@@ -275,6 +280,30 @@ test('background: imports keys from old JSON/TXT files and uploads sanitized log
   assert.match(sent, /Authorization: \*\*\*/);
   assert.match(sent, /Manga Translator 0\.1\.0/);
   assert.equal((await bg.send({ type: 'mt-boot' })).lastLogUrl, 'https://dpaste.com/ABC123');
+});
+
+test('background: log upload posts to ntfy through native handler first (avoids browser Origin 403)', async () => {
+  const bg = createSandbox({ nativeUpload: true });
+  let browserNtfyCalls = 0;
+  bg.setFetch(async (url, options) => {
+    if (String(url).includes('ntfy.sh')) { browserNtfyCalls++; return new Response('{}', { status: 403 }); }
+    if (String(url).includes('dpaste.com')) return new Response('https://dpaste.com/NATIVE1', { status: 200 });
+    return new Response('{}', { status: 500 });
+  });
+  const log = await bg.send({
+    type: 'mt-log-upload',
+    text: 'журнал\nключ gsk_secret_value_123456 Authorization: Bearer sk-or-v1-secretsecretsecret',
+    note: 'native-test'
+  });
+  assert.equal(log.channel, true);
+  assert.equal(log.url, 'https://dpaste.com/NATIVE1');
+  assert.equal(browserNtfyCalls, 0, 'browser fetch to ntfy is not attempted when native upload succeeded');
+  assert.equal(bg.uploads.length, 1);
+  assert.match(bg.uploads[0].topic, /^[A-Za-z0-9_-]{8,64}$/);
+  assert.equal(bg.uploads[0].title, 'MangaTranslator log');
+  assert.ok(!bg.uploads[0].body.includes('gsk_secret_value_123456'));
+  assert.ok(!bg.uploads[0].body.includes('sk-or-v1-secretsecretsecret'));
+  assert.match(bg.uploads[0].body, /gsk_\*\*\*/);
 });
 
 test('background: creates a wiki-grounded series profile once and injects it into translation', async () => {

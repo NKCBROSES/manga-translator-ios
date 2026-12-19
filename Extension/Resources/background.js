@@ -2034,15 +2034,31 @@ async function handleLogUpload(msg) {
   const errors = [];
   let channelSent = false;
   // 1) Private-ish ntfy topic the maintainer can poll without asking for a link.
+  // Safari extension fetch requests carry Origin: safari-web-extension://…,
+  // and ntfy.sh rejects such browser origins with HTTP 403. Post through the
+  // native Swift handler first (URLSession sends no Origin), then fall back to
+  // browser fetch for older native builds.
   try {
-    const res = await fetch('https://ntfy.sh/' + encodeURIComponent(topic), {
-      method: 'POST',
-      headers: { Title: 'MangaTranslator log', Tags: 'memo', 'Content-Type': 'text/plain; charset=utf-8' },
+    const native = await nativeRequest({
+      type: 'uploadLog',
+      topic,
+      title: 'MangaTranslator log',
       body
-    });
-    if (!res.ok) throw new Error('ntfy ' + res.status);
-    channelSent = true;
-  } catch (error) { errors.push(String(error && error.message || error)); }
+    }, { timeoutMs: 22_000, retries: 0 });
+    if (native && native.ok) channelSent = true;
+    else throw new Error('native upload failed');
+  } catch (nativeError) {
+    errors.push('native: ' + String(nativeError && nativeError.message || nativeError));
+    try {
+      const res = await fetch('https://ntfy.sh/' + encodeURIComponent(topic), {
+        method: 'POST',
+        headers: { Title: 'MangaTranslator log', Tags: 'memo', 'Content-Type': 'text/plain; charset=utf-8' },
+        body
+      });
+      if (!res.ok) throw new Error('ntfy ' + res.status);
+      channelSent = true;
+    } catch (error) { errors.push(String(error && error.message || error)); }
+  }
   // 2) Public paste link shown to the user (short URL).
   let link = '';
   const pasteAttempts = [
