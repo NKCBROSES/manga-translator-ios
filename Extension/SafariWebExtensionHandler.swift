@@ -119,46 +119,62 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
         }
     }
 
+    private static func performRecognition(cgImage: CGImage,
+                                            orientation: CGImagePropertyOrientation,
+                                            languages: [String],
+                                            autoDetect: Bool,
+                                            correction: Bool) -> [VNRecognizedTextObservation]? {
+        let request = VNRecognizeTextRequest()
+        request.recognitionLevel = .accurate
+        request.usesLanguageCorrection = correction
+        request.minimumTextHeight = 0.0
+        if autoDetect || languages.isEmpty {
+            request.automaticallyDetectsLanguage = true
+        } else {
+            request.automaticallyDetectsLanguage = false
+            request.recognitionLanguages = languages
+        }
+        let handler = VNImageRequestHandler(cgImage: cgImage, orientation: orientation, options: [:])
+        do {
+            try handler.perform([request])
+            return request.results ?? []
+        } catch {
+            return nil
+        }
+    }
+
     private static func recognizeText(in image: UIImage, languages: [String]) -> [String: Any] {
         guard let cgImage = image.cgImage else {
             return ["error": "bad-image"]
         }
-        let request = VNRecognizeTextRequest()
-        request.recognitionLevel = .accurate
-        request.usesLanguageCorrection = true
-        request.minimumTextHeight = 0.0
-
-        let supported = (try? request.supportedRecognitionLanguages()) ?? []
+        let orientation = CGImagePropertyOrientation(image.imageOrientation)
+        let probe = VNRecognizeTextRequest()
+        let supported = (try? probe.supportedRecognitionLanguages()) ?? []
         let wanted = languages.filter { supported.contains($0) }
-        if wanted.isEmpty {
-            request.automaticallyDetectsLanguage = true
-        } else {
-            request.automaticallyDetectsLanguage = false
-            request.recognitionLanguages = wanted
-        }
-
-        let handler = VNImageRequestHandler(cgImage: cgImage,
-                                            orientation: CGImagePropertyOrientation(image.imageOrientation),
-                                            options: [:])
-        do {
-            try handler.perform([request])
-        } catch {
-            // Retry once with automatic language detection; an unusual language
-            // combination must not fail the whole page.
-            let fallback = VNRecognizeTextRequest()
-            fallback.recognitionLevel = .accurate
-            fallback.usesLanguageCorrection = true
-            fallback.automaticallyDetectsLanguage = true
-            do {
-                try VNImageRequestHandler(cgImage: cgImage,
-                                          orientation: CGImagePropertyOrientation(image.imageOrientation),
-                                          options: [:]).perform([fallback])
-                return encode(observations: fallback.results ?? [], width: cgImage.width, height: cgImage.height)
-            } catch {
-                return ["error": "ocr-failed"]
+        var observations: [VNRecognizedTextObservation] = []
+        var performed = false
+        if !wanted.isEmpty {
+            if let first = performRecognition(cgImage: cgImage, orientation: orientation,
+                                              languages: wanted, autoDetect: false, correction: true) {
+                observations = first
+                performed = true
             }
         }
-        return encode(observations: request.results ?? [], width: cgImage.width, height: cgImage.height)
+        if observations.isEmpty {
+            // Empty result often means the language hint did not match the page
+            // (e.g. site declares Japanese but the chapter is English) or the
+            // stylised lettering fought language correction. Retry once with
+            // automatic detection and correction off.
+            if let fallback = performRecognition(cgImage: cgImage, orientation: orientation,
+                                                 languages: [], autoDetect: true, correction: false) {
+                observations = fallback
+                performed = true
+            }
+        }
+        if !performed {
+            return ["error": "ocr-failed"]
+        }
+        return encode(observations: observations, width: cgImage.width, height: cgImage.height)
     }
 
     private static func encode(observations: [VNRecognizedTextObservation], width: Int, height: Int) -> [String: Any] {

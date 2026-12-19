@@ -75,6 +75,7 @@
   const harness = window.__mtHarness = {
     ocrCalls: 0,
     ocrLanguages: [],
+    ocrImageSizes: [],
     siteRequests: 0,
     mangaRequests: 0,
     profileRequests: 0,
@@ -115,6 +116,7 @@
         const index = Math.min(harness.ocrCalls, pages.length - 1);
         harness.ocrCalls++;
         harness.ocrLanguages.push(Array.isArray(message.languages) ? message.languages.slice() : []);
+        harness.ocrImageSizes.push(typeof message.image === 'string' ? message.image.length : 0);
         return delay(Number(harness.ocrDelayMs) >= 0 ? Number(harness.ocrDelayMs) : 35, { lines: pages[index].map(line => ({ ...line })), width: 800, height: 1400 });
       }
       case 'mt-translate-batch': {

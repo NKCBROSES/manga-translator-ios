@@ -1009,7 +1009,7 @@ function scheduleAutoRetry(remainingCount, ctx) {
     autoRetryStep = 0;
     return 0;
   }
-  const fatal = /API-ключ|не добавлено ни одного|ключ отклонён|требуется баланс|модель не найдена|нет доступа к модели/i.test(ctx.lastErrorText || '');
+  const fatal = /API-ключ|не добавлено ни одного|ключ отклонён|требуется баланс|модель не найдена|нет доступа к модели|OCR не распознал текст/i.test(ctx.lastErrorText || '');
   if (fatal) {
     autoRetryAfter = 0;
     return 0;
@@ -1125,6 +1125,7 @@ async function translateManga(job, options = {}) {
           state.prepAttempts++;
           state.error = (error && error.message) || String(error);
           traceDiag('Стр. ' + state.displayNumber + ': ошибка подготовки · ' + state.error);
+          if (!ctx.lastErrorText) ctx.lastErrorText = state.error;
           notify('Страница ' + state.displayNumber + ' пропущена: ' + state.error, 3500);
         } finally {
           state.preparing = null;
@@ -1252,7 +1253,8 @@ async function translateManga(job, options = {}) {
     } else if (options.single) {
       notify('Не удалось перевести часть страницы. Нажмите кнопку ещё раз, чтобы повторить.', 8000);
     } else {
-      notify('Готово: ' + counters.done + ' из ' + total + ' страниц. Не удалось перевести ' + failed + ': проверьте ключи API.', 8000);
+      notify('Готово: ' + counters.done + ' из ' + total + ' страниц. Не удалось перевести ' + failed + '. ' +
+        (ctx.lastErrorText || 'Проверьте ключи API и нажмите кнопку ещё раз.'), 9000);
     }
     if (!options.single && !autoFollow) startFollowing();
   } else if (auto) {
@@ -1276,6 +1278,11 @@ function chapterIdentity(href) {
       .replace(/\/p\/\d+\/?$/i, '/')
       .replace(/\/page\/\d+\/?$/i, '/')
       .replace(/\/+$/, '');
+    // Single-image-per-URL galleries: /g/<gallery>/<page>/ stays one chapter
+    // when the reader flips to the next page (full page reload).
+    if (/(?:^|\.)nhentai\.net$/i.test(u.hostname)) {
+      path = path.replace(/^(\/g\/[^/]+)\/\d+\/?$/i, '$1/');
+    }
     const keep = [...u.searchParams.entries()]
       .filter(([key]) => !/^(?:page|p|style|manga-paged|amppaged|nav)$/i.test(key))
       .sort((a, b) => a[0].localeCompare(b[0]));

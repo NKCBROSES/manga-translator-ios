@@ -168,10 +168,14 @@ export function planBands(width, height) {
   return bands;
 }
 
+// Safari's WebExtension native bridge can silently truncate/drop very large
+// OCR payloads: a detailed 1280×1808 page encoded to ~1 MB base64 came back
+// with 0 recognised lines. Keep the JPEG payload comfortably below that limit
+// by shrinking the scan (and only then lowering JPEG quality if still needed).
+const OCR_MAX_BASE64_CHARS = 440 * 1024;
+
 function captureOcrBand(sourceEl, band, W, H) {
   const span = band.to - band.from;
-  // Keep the native message compact: Safari's native bridge slows down or
-  // stalls on multi-megabyte payloads.
   let outW = W;
   if (outW < 900) outW = Math.min(1100, Math.round(outW * 1.35));
   outW = Math.min(outW, 1200);
@@ -181,16 +185,33 @@ function captureOcrBand(sourceEl, band, W, H) {
     outH = Math.max(1, Math.round(span * outW / W));
   }
   const canvas = document.createElement('canvas');
-  canvas.width = outW; canvas.height = outH;
   const ctx = canvas.getContext('2d');
-  ctx.imageSmoothingEnabled = true;
-  ctx.imageSmoothingQuality = 'high';
-  ctx.drawImage(sourceEl, 0, band.from, W, span, 0, 0, outW, outH);
-  let dataUrl;
-  try { dataUrl = canvas.toDataURL('image/jpeg', 0.82); }
-  finally { canvas.width = canvas.height = 1; }
+  let quality = 0.82;
+  let dataUrl = '';
+  try {
+    for (let attempt = 0; attempt < 7; attempt++) {
+      canvas.width = outW; canvas.height = outH;
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
+      ctx.drawImage(sourceEl, 0, band.from, W, span, 0, 0, outW, outH);
+      dataUrl = canvas.toDataURL('image/jpeg', quality);
+      const comma = dataUrl.indexOf(',');
+      const b64Length = comma >= 0 ? dataUrl.length - comma - 1 : dataUrl.length;
+      if (b64Length <= OCR_MAX_BASE64_CHARS) break;
+      if (outW > 760) {
+        const ratio = Math.min(0.9, Math.max(0.55, Math.sqrt(OCR_MAX_BASE64_CHARS / Math.max(1, b64Length)) * 0.96));
+        outW = Math.max(760, Math.round(outW * ratio));
+        outH = Math.max(1, Math.round(span * outW / W));
+      } else if (outW > 640) {
+        outW = 640;
+        outH = Math.max(1, Math.round(span * outW / W));
+      } else {
+        quality = Math.max(0.45, quality - 0.12);
+      }
+    }
+  } finally { canvas.width = canvas.height = 1; }
   const comma = dataUrl.indexOf(',');
-  return { base64: comma >= 0 ? dataUrl.slice(comma + 1) : dataUrl, outW, outH };
+  return { base64: comma >= 0 ? dataUrl.slice(comma + 1) : dataUrl, outW, outH, quality };
 }
 
 export function mapBandLine(band, line, H, W) {
@@ -750,20 +771,49 @@ async function prepareMangaPage(img, index) {
     }
     const bands = planBands(W, H);
     traceDiag('Подготовка стр. ' + (index + 1) + ': ' + W + '×' + H + ', полос ' + bands.length + (clean.element === img ? ' (прямое чтение)' : ' (через загрузку)'));
-    const lines = [];
-    for (const [bandIndex, band] of bands.entries()) {
-      const ocrStarted = performance.now();
-      const { base64 } = captureOcrBand(clean.element, band, W, H);
-      const response = await sendMessage({ type: 'mt-ocr', image: base64, languages: ocrLanguageHints() }, 30_000);
-      const found = Array.isArray(response && response.lines) ? response.lines : [];
-      traceDiag('OCR ' + (bandIndex + 1) + '/' + bands.length + ': ' + Math.round(performance.now() - ocrStarted) + ' мс, ' + Math.round(base64.length / 1024) + ' КБ, строк ' + found.length);
-      for (const line of found) {
-        if (!line || typeof line.text !== 'string' || !line.text.trim()) continue;
-        const mapped = mapBandLine(band, line, H, W);
-        if (mapped) lines.push(mapped);
+    const languageHints = ocrLanguageHints();
+    const runOcrBands = async (list, useAutoLanguage, label) => {
+      const mappedLines = [];
+      for (const [bandIndex, band] of list.entries()) {
+        const ocrStarted = performance.now();
+        const { base64 } = captureOcrBand(clean.element, band, W, H);
+        const response = await sendMessage({
+          type: 'mt-ocr', image: base64,
+          languages: useAutoLanguage ? [] : languageHints
+        }, 30_000);
+        const found = Array.isArray(response && response.lines) ? response.lines : [];
+        traceDiag('OCR ' + (bandIndex + 1) + '/' + list.length + (label ? ' (' + label + ')' : '') + ': ' +
+          Math.round(performance.now() - ocrStarted) + ' мс, ' + Math.round(base64.length / 1024) + ' КБ, строк ' + found.length);
+        for (const line of found) {
+          if (!line || typeof line.text !== 'string' || !line.text.trim()) continue;
+          const mapped = mapBandLine(band, line, H, W);
+          if (mapped) mappedLines.push(mapped);
+        }
       }
-    }
+      return mappedLines;
+    };
+    let lines = await runOcrBands(bands, false, '');
     const bubbles = analyzePageBubbles(clean.element, W, H, bands);
+    if (!lines.length && bubbles.length) {
+      // A page with detected speech balloons but zero OCR lines is suspicious
+      // (large payload/misfired language hint). Retry in smaller vertical
+      // slices with automatic language detection before giving up honestly.
+      traceDiag('OCR не нашёл строк на стр. ' + (index + 1) + ', пробую полосами с автозыком');
+      const halves = [];
+      for (const band of bands) {
+        const coreHeight = band.bottom - band.top;
+        if (coreHeight < 140) { halves.push(band); continue; }
+        const middle = Math.round((band.top + band.bottom) / 2);
+        const overlap = Math.max(24, Math.round(coreHeight * 0.06));
+        halves.push({ top: band.top, bottom: middle, from: band.from, to: Math.min(band.to, middle + overlap) });
+        halves.push({ top: middle, bottom: band.bottom, from: Math.max(band.from, middle - overlap), to: band.to });
+      }
+      lines = await runOcrBands(halves, true, 'частями');
+    }
+    if (!lines.length && bubbles.length) {
+      traceDiag('Стр. ' + (index + 1) + ': OCR не распознал текст в облачках: ' + bubbles.length);
+      throw Object.assign(new Error('OCR не распознал текст на странице (облачков: ' + bubbles.length + ').'), { code: 'ocr-empty' });
+    }
     let blocks = buildBlocks(lines, bubbles);
     blocks = dedupeBlocks(blocks);
     traceDiag('Стр. ' + (index + 1) + ': облачков ' + bubbles.length + ', блоков ' + blocks.length + ', строк ' + lines.length);
