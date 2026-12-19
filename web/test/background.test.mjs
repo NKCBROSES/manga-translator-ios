@@ -10,7 +10,16 @@ import { dirname, join } from 'node:path';
 import vm from 'node:vm';
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
-const backgroundSource = readFileSync(join(ROOT, '..', 'Extension', 'Resources', 'background.js'), 'utf8');
+const backgroundPath = join(ROOT, '..', 'Extension', 'Resources', 'background.js');
+const backgroundSource = readFileSync(backgroundPath, 'utf8');
+
+test('background bundle is pure ASCII so Safari legacy encoding cannot corrupt prompts', () => {
+  const bytes = readFileSync(backgroundPath);
+  let nonAscii = 0;
+  for (const byte of bytes) if (byte >= 128) nonAscii++;
+  assert.equal(nonAscii, 0, 'background.js must contain only ASCII bytes (non-ASCII escaped as \\uXXXX)');
+  assert.ok(backgroundSource.includes('\\u041d\\u0435'), 'Russian literals are escaped, not stored as raw UTF-8');
+});
 
 function createSandbox(options = {}) {
   const storage = new Map();

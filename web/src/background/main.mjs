@@ -297,8 +297,8 @@ async function listKeyAccountIds() {
 }
 
 async function callModelWithFallback(prompt, maxTokens, options = {}) {
-  const perCallTimeoutMs = Math.max(6000, Number(options.perCallTimeoutMs) || 18_000);
-  const totalTimeoutMs = Math.max(perCallTimeoutMs, Number(options.totalTimeoutMs) || 24_000);
+  const perCallTimeoutMs = Math.max(6000, Number(options.perCallTimeoutMs) || 12_000);
+  const totalTimeoutMs = Math.max(perCallTimeoutMs, Number(options.totalTimeoutMs) || 26_000);
   const startedAt = Date.now();
   let budgetExhausted = false;
   const available = (await loadKeysMeta()).filter(meta => meta && meta.enabled !== false && PROVIDERS[meta.provider]);

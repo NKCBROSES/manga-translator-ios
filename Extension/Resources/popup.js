@@ -17,12 +17,12 @@ function rpc(message) {
     const fail = error => {
       if (settled) return;
       settled = true;
-      reject(new Error((error && error.message) || 'Нет связи с расширением.'));
+      reject(new Error((error && error.message) || '\u041d\u0435\u0442 \u0441\u0432\u044f\u0437\u0438 \u0441 \u0440\u0430\u0441\u0448\u0438\u0440\u0435\u043d\u0438\u0435\u043c.'));
     };
     try {
       const maybe = browser.runtime.sendMessage(message, response => {
         const lastError = browser.runtime.lastError;
-        if (lastError) fail(new Error(lastError.message || 'Нет связи с расширением.'));
+        if (lastError) fail(new Error(lastError.message || '\u041d\u0435\u0442 \u0441\u0432\u044f\u0437\u0438 \u0441 \u0440\u0430\u0441\u0448\u0438\u0440\u0435\u043d\u0438\u0435\u043c.'));
         else finish(response);
       });
       if (maybe && typeof maybe.then === 'function') maybe.then(finish, fail);
@@ -61,9 +61,9 @@ function renderNativeStatus() {
   const native = state.native || {};
   status.classList.toggle('bad', !native.ok);
   if (native.ok) {
-    status.textContent = 'OCR на устройстве готов · iOS · версия ' + (native.version || '?');
+    status.textContent = 'OCR \u043d\u0430 \u0443\u0441\u0442\u0440\u043e\u0439\u0441\u0442\u0432\u0435 \u0433\u043e\u0442\u043e\u0432 \u00b7 iOS \u00b7 \u0432\u0435\u0440\u0441\u0438\u044f ' + (native.version || '?');
   } else {
-    status.textContent = 'Нативный обработчик недоступен: ' + (native.error || 'включите расширение в настройках Safari');
+    status.textContent = '\u041d\u0430\u0442\u0438\u0432\u043d\u044b\u0439 \u043e\u0431\u0440\u0430\u0431\u043e\u0442\u0447\u0438\u043a \u043d\u0435\u0434\u043e\u0441\u0442\u0443\u043f\u0435\u043d: ' + (native.error || '\u0432\u043a\u043b\u044e\u0447\u0438\u0442\u0435 \u0440\u0430\u0441\u0448\u0438\u0440\u0435\u043d\u0438\u0435 \u0432 \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0430\u0445 Safari');
   }
 }
 
@@ -83,7 +83,7 @@ function syncProviderFields() {
   model.value = provider.defaultModel || '';
   model.placeholder = provider.defaultModel || '';
   byId('account-row').hidden = !provider.needsAccount;
-  byId('key-value').placeholder = provider.keyHint || 'вставьте ключ';
+  byId('key-value').placeholder = provider.keyHint || '\u0432\u0441\u0442\u0430\u0432\u044c\u0442\u0435 \u043a\u043b\u044e\u0447';
 }
 
 function renderKeys() {
@@ -91,28 +91,28 @@ function renderKeys() {
   const keys = state.keys || [];
   list.replaceChildren(...keys.map(key => {
     const output = node('output', {});
-    const test = node('button', { class: 'small', type: 'button' }, 'Проверить');
+    const test = node('button', { class: 'small', type: 'button' }, '\u041f\u0440\u043e\u0432\u0435\u0440\u0438\u0442\u044c');
     test.addEventListener('click', async () => {
-      output.textContent = 'Проверяю ключ…';
+      output.textContent = '\u041f\u0440\u043e\u0432\u0435\u0440\u044f\u044e \u043a\u043b\u044e\u0447\u2026';
       test.disabled = true;
       try {
         const result = await rpc({ type: 'mt-key-test', id: key.id });
-        output.textContent = 'Ключ работает · ' + result.ms + ' мс · модель ' + result.model;
+        output.textContent = '\u041a\u043b\u044e\u0447 \u0440\u0430\u0431\u043e\u0442\u0430\u0435\u0442 \u00b7 ' + result.ms + ' \u043c\u0441 \u00b7 \u043c\u043e\u0434\u0435\u043b\u044c ' + result.model;
       } catch (error) {
         output.textContent = error.message;
       } finally { test.disabled = false; }
     });
-    const remove = node('button', { class: 'small danger', type: 'button' }, 'Удалить');
+    const remove = node('button', { class: 'small danger', type: 'button' }, '\u0423\u0434\u0430\u043b\u0438\u0442\u044c');
     remove.addEventListener('click', async () => {
       remove.disabled = true;
       try { await rpc({ type: 'mt-key-remove', id: key.id }); await refresh(); }
       catch (error) { output.textContent = error.message; remove.disabled = false; }
     });
     const subtitle = key.model +
-      (key.account ? ' · аккаунт ' + key.account.slice(0, 6) + '…' : '') +
-      (key.hasKey ? '' : ' · ключ не найден в связке ключей — удалите и добавьте заново');
+      (key.account ? ' \u00b7 \u0430\u043a\u043a\u0430\u0443\u043d\u0442 ' + key.account.slice(0, 6) + '\u2026' : '') +
+      (key.hasKey ? '' : ' \u00b7 \u043a\u043b\u044e\u0447 \u043d\u0435 \u043d\u0430\u0439\u0434\u0435\u043d \u0432 \u0441\u0432\u044f\u0437\u043a\u0435 \u043a\u043b\u044e\u0447\u0435\u0439 \u2014 \u0443\u0434\u0430\u043b\u0438\u0442\u0435 \u0438 \u0434\u043e\u0431\u0430\u0432\u044c\u0442\u0435 \u0437\u0430\u043d\u043e\u0432\u043e');
     return node('li', { class: 'item' },
-      node('div', { class: 'item-title' }, key.providerName + (key.label ? ' · ' + key.label : '')),
+      node('div', { class: 'item-title' }, key.providerName + (key.label ? ' \u00b7 ' + key.label : '')),
       node('div', { class: 'item-sub' }, subtitle),
       node('div', { class: 'item-actions' }, test, remove, output)
     );
@@ -131,22 +131,22 @@ function renderSites() {
   if (!list) return;
   const sites = state.customSites || [];
   if (!sites.length) {
-    list.replaceChildren(node('li', { class: 'item' }, node('div', { class: 'item-sub' }, 'Своих сайтов пока нет.')));
+    list.replaceChildren(node('li', { class: 'item' }, node('div', { class: 'item-sub' }, '\u0421\u0432\u043e\u0438\u0445 \u0441\u0430\u0439\u0442\u043e\u0432 \u043f\u043e\u043a\u0430 \u043d\u0435\u0442.')));
     return;
   }
   list.replaceChildren(...sites.map(site => {
-    const remove = node('button', { class: 'small danger', type: 'button' }, 'Удалить');
+    const remove = node('button', { class: 'small danger', type: 'button' }, '\u0423\u0434\u0430\u043b\u0438\u0442\u044c');
     remove.addEventListener('click', async () => {
       remove.disabled = true;
       try {
         const result = await rpc({ type: 'mt-site-remove', domain: site.domain });
         if (state) state.customSites = result.sites || [];
         renderSites();
-        byId('site-status').textContent = 'Сайт удалён. Обновите страницу сайта в Safari.';
+        byId('site-status').textContent = '\u0421\u0430\u0439\u0442 \u0443\u0434\u0430\u043b\u0451\u043d. \u041e\u0431\u043d\u043e\u0432\u0438\u0442\u0435 \u0441\u0442\u0440\u0430\u043d\u0438\u0446\u0443 \u0441\u0430\u0439\u0442\u0430 \u0432 Safari.';
       } catch (error) { remove.disabled = false; byId('site-status').textContent = error.message; }
     });
-    const subtitle = (site.type === 'novel' ? 'новелла (текст)' : 'манга (картинки)') +
-      (site.selector ? ' · селектор: ' + site.selector : ' · автоопределение');
+    const subtitle = (site.type === 'novel' ? '\u043d\u043e\u0432\u0435\u043b\u043b\u0430 (\u0442\u0435\u043a\u0441\u0442)' : '\u043c\u0430\u043d\u0433\u0430 (\u043a\u0430\u0440\u0442\u0438\u043d\u043a\u0438)') +
+      (site.selector ? ' \u00b7 \u0441\u0435\u043b\u0435\u043a\u0442\u043e\u0440: ' + site.selector : ' \u00b7 \u0430\u0432\u0442\u043e\u043e\u043f\u0440\u0435\u0434\u0435\u043b\u0435\u043d\u0438\u0435');
     return node('li', { class: 'item' },
       node('div', { class: 'item-title' }, site.domain),
       node('div', { class: 'item-sub' }, subtitle),
@@ -159,19 +159,19 @@ function renderMemories() {
   const list = byId('memory-list');
   const memories = state.memories || [];
   list.replaceChildren(...memories.map(memory => {
-    const view = node('button', { class: 'small', type: 'button' }, 'Показать');
+    const view = node('button', { class: 'small', type: 'button' }, '\u041f\u043e\u043a\u0430\u0437\u0430\u0442\u044c');
     view.addEventListener('click', async () => {
       try {
         const result = await rpc({ type: 'mt-memory-get', key: memory.key });
         currentMemoryKey = memory.key;
-        byId('memory-title').textContent = 'Память: ' + (result.memory.seriesTitle || memory.key);
-        byId('memory-text').textContent = result.prompt || 'Память пока пуста.';
+        byId('memory-title').textContent = '\u041f\u0430\u043c\u044f\u0442\u044c: ' + (result.memory.seriesTitle || memory.key);
+        byId('memory-text').textContent = result.prompt || '\u041f\u0430\u043c\u044f\u0442\u044c \u043f\u043e\u043a\u0430 \u043f\u0443\u0441\u0442\u0430.';
         const box = byId('memory-view');
         box.hidden = false; box.open = true;
         box.scrollIntoView({ block: 'nearest' });
-      } catch (error) { view.textContent = 'Ошибка: ' + error.message; }
+      } catch (error) { view.textContent = '\u041e\u0448\u0438\u0431\u043a\u0430: ' + error.message; }
     });
-    const remove = node('button', { class: 'small danger', type: 'button' }, 'Удалить');
+    const remove = node('button', { class: 'small danger', type: 'button' }, '\u0423\u0434\u0430\u043b\u0438\u0442\u044c');
     remove.addEventListener('click', async () => {
       remove.disabled = true;
       try {
@@ -180,8 +180,8 @@ function renderMemories() {
         await refresh();
       } catch (error) { remove.disabled = false; }
     });
-    const subtitle = memory.names + ' имён · ' + memory.terms + ' терминов · ' + memory.chapters + ' глав' +
-      (memory.updatedAt ? ' · обновлено ' + formatDate(memory.updatedAt) : '');
+    const subtitle = memory.names + ' \u0438\u043c\u0451\u043d \u00b7 ' + memory.terms + ' \u0442\u0435\u0440\u043c\u0438\u043d\u043e\u0432 \u00b7 ' + memory.chapters + ' \u0433\u043b\u0430\u0432' +
+      (memory.updatedAt ? ' \u00b7 \u043e\u0431\u043d\u043e\u0432\u043b\u0435\u043d\u043e ' + formatDate(memory.updatedAt) : '');
     return node('li', { class: 'item' },
       node('div', { class: 'item-title' }, memory.seriesTitle || memory.key),
       node('div', { class: 'item-sub' }, subtitle),
@@ -195,7 +195,7 @@ function renderLastLog() {
   if (!box) return;
   if (state && state.lastLogUrl) {
     box.hidden = false;
-    box.textContent = 'Последний отправленный лог: ' + state.lastLogUrl;
+    box.textContent = '\u041f\u043e\u0441\u043b\u0435\u0434\u043d\u0438\u0439 \u043e\u0442\u043f\u0440\u0430\u0432\u043b\u0435\u043d\u043d\u044b\u0439 \u043b\u043e\u0433: ' + state.lastLogUrl;
   } else {
     box.hidden = true;
     box.textContent = '';
@@ -221,19 +221,19 @@ async function refresh() {
   } catch (error) {
     const status = byId('native-status');
     status.classList.add('bad');
-    status.textContent = 'Фоновая часть расширения не отвечает: ' + error.message;
+    status.textContent = '\u0424\u043e\u043d\u043e\u0432\u0430\u044f \u0447\u0430\u0441\u0442\u044c \u0440\u0430\u0441\u0448\u0438\u0440\u0435\u043d\u0438\u044f \u043d\u0435 \u043e\u0442\u0432\u0435\u0447\u0430\u0435\u0442: ' + error.message;
   }
 }
 
 async function importKeyText(text) {
   const status = byId('import-status');
-  status.textContent = 'Разбираю ключи…';
+  status.textContent = '\u0420\u0430\u0437\u0431\u0438\u0440\u0430\u044e \u043a\u043b\u044e\u0447\u0438\u2026';
   try {
     const result = await rpc({ type: 'mt-keys-import', text });
     const parts = Object.entries(result.summary || {}).map(([name, count]) => name + ': ' + count);
-    status.textContent = 'Добавлено ключей: ' + result.added + (parts.length ? ' (' + parts.join(', ') + ')' : '') +
-      (result.skipped ? ' · пропущено: ' + result.skipped : '') +
-      (result.added ? '. Нажмите «Проверить» у ключа.' : '. Новых ключей не найдено.');
+    status.textContent = '\u0414\u043e\u0431\u0430\u0432\u043b\u0435\u043d\u043e \u043a\u043b\u044e\u0447\u0435\u0439: ' + result.added + (parts.length ? ' (' + parts.join(', ') + ')' : '') +
+      (result.skipped ? ' \u00b7 \u043f\u0440\u043e\u043f\u0443\u0449\u0435\u043d\u043e: ' + result.skipped : '') +
+      (result.added ? '. \u041d\u0430\u0436\u043c\u0438\u0442\u0435 \u00ab\u041f\u0440\u043e\u0432\u0435\u0440\u0438\u0442\u044c\u00bb \u0443 \u043a\u043b\u044e\u0447\u0430.' : '. \u041d\u043e\u0432\u044b\u0445 \u043a\u043b\u044e\u0447\u0435\u0439 \u043d\u0435 \u043d\u0430\u0439\u0434\u0435\u043d\u043e.');
     await refresh();
   } catch (error) {
     status.textContent = error.message;
@@ -257,7 +257,7 @@ function bind() {
 
   byId('import-text-btn').addEventListener('click', async () => {
     const area = byId('import-text');
-    if (!area.value.trim()) { byId('import-status').textContent = 'Вставьте текст файла с ключами.'; return; }
+    if (!area.value.trim()) { byId('import-status').textContent = '\u0412\u0441\u0442\u0430\u0432\u044c\u0442\u0435 \u0442\u0435\u043a\u0441\u0442 \u0444\u0430\u0439\u043b\u0430 \u0441 \u043a\u043b\u044e\u0447\u0430\u043c\u0438.'; return; }
     await importKeyText(area.value);
     area.value = '';
   });
@@ -269,14 +269,14 @@ function bind() {
     const model = byId('key-model').value.trim();
     const account = byId('key-account').value.trim();
     const key = byId('key-value').value.trim();
-    if (!key) { status.textContent = 'Вставьте ключ.'; return; }
+    if (!key) { status.textContent = '\u0412\u0441\u0442\u0430\u0432\u044c\u0442\u0435 \u043a\u043b\u044e\u0447.'; return; }
     button.disabled = true;
-    status.textContent = 'Сохраняю ключ в связке ключей…';
+    status.textContent = '\u0421\u043e\u0445\u0440\u0430\u043d\u044f\u044e \u043a\u043b\u044e\u0447 \u0432 \u0441\u0432\u044f\u0437\u043a\u0435 \u043a\u043b\u044e\u0447\u0435\u0439\u2026';
     try {
       await rpc({ type: 'mt-key-add', provider, model, account, key });
       byId('key-value').value = '';
       byId('key-account').value = '';
-      status.textContent = 'Ключ добавлен. Нажмите «Проверить», чтобы убедиться, что он работает.';
+      status.textContent = '\u041a\u043b\u044e\u0447 \u0434\u043e\u0431\u0430\u0432\u043b\u0435\u043d. \u041d\u0430\u0436\u043c\u0438\u0442\u0435 \u00ab\u041f\u0440\u043e\u0432\u0435\u0440\u0438\u0442\u044c\u00bb, \u0447\u0442\u043e\u0431\u044b \u0443\u0431\u0435\u0434\u0438\u0442\u044c\u0441\u044f, \u0447\u0442\u043e \u043e\u043d \u0440\u0430\u0431\u043e\u0442\u0430\u0435\u0442.';
       await refresh();
     } catch (error) {
       status.textContent = error.message;
@@ -289,16 +289,16 @@ function bind() {
     const domain = byId('site-domain').value.trim();
     const type = byId('site-type').value;
     const selector = byId('site-selector').value.trim();
-    if (!domain) { status.textContent = 'Введите домен, например example.com.'; return; }
+    if (!domain) { status.textContent = '\u0412\u0432\u0435\u0434\u0438\u0442\u0435 \u0434\u043e\u043c\u0435\u043d, \u043d\u0430\u043f\u0440\u0438\u043c\u0435\u0440 example.com.'; return; }
     button.disabled = true;
-    status.textContent = 'Сохраняю сайт…';
+    status.textContent = '\u0421\u043e\u0445\u0440\u0430\u043d\u044f\u044e \u0441\u0430\u0439\u0442\u2026';
     try {
       const result = await rpc({ type: 'mt-site-add', domain, siteType: type, selector });
       if (state) state.customSites = result.sites || [];
       byId('site-domain').value = '';
       byId('site-selector').value = '';
       renderSites();
-      status.textContent = 'Сайт добавлен. Обновите страницу сайта в Safari — кнопка перевода появится.';
+      status.textContent = '\u0421\u0430\u0439\u0442 \u0434\u043e\u0431\u0430\u0432\u043b\u0435\u043d. \u041e\u0431\u043d\u043e\u0432\u0438\u0442\u0435 \u0441\u0442\u0440\u0430\u043d\u0438\u0446\u0443 \u0441\u0430\u0439\u0442\u0430 \u0432 Safari \u2014 \u043a\u043d\u043e\u043f\u043a\u0430 \u043f\u0435\u0440\u0435\u0432\u043e\u0434\u0430 \u043f\u043e\u044f\u0432\u0438\u0442\u0441\u044f.';
     } catch (error) { status.textContent = error.message; }
     finally { button.disabled = false; }
   });
@@ -310,7 +310,7 @@ function bind() {
     try {
       const result = await rpc({ type: 'mt-settings-save', patch: { sourceLanguage: byId('setting-language').value, sfx: byId('setting-sfx').checked } });
       if (state) state.settings = result.settings;
-      status.textContent = 'Настройки сохранены.';
+      status.textContent = '\u041d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0438 \u0441\u043e\u0445\u0440\u0430\u043d\u0435\u043d\u044b.';
     } catch (error) { status.textContent = error.message; }
     finally { button.disabled = false; }
   });
