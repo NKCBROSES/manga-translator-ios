@@ -676,6 +676,45 @@ function attachErasePatchesLegacy(sourceEl, W, H, blocks) {
 // ---------------------------------------------------------------------------
 // Full page preparation
 
+/**
+ * Language hints for the native Vision OCR. Explicit Chinese/Korean/Japanese
+ * recognition languages are noticeably more accurate than blind auto-detect
+ * (especially distinguishing Japanese kanji/kana from Chinese), so use the
+ * user's selected source language first, then the page's declared language.
+ */
+function ocrLanguageHints() {
+  const settingMap = {
+    '日本語': ['ja-JP'], '한국어': ['ko-KR'], '中文': ['zh-Hans', 'zh-Hant'],
+    'English': ['en-US'], 'Bahasa Indonesia': ['id-ID'], 'Español': ['es-ES'],
+    'Italiano': ['it-IT'], 'Français': ['fr-FR'], 'Português': ['pt-BR'], 'Deutsch': ['de-DE']
+  };
+  try {
+    const selected = typeof settings !== 'undefined' && settings ? settings.sourceLanguage : 'auto';
+    if (selected && selected !== 'auto' && settingMap[selected]) return settingMap[selected];
+  } catch { /* ignore */ }
+  let tag = '';
+  try { tag = String((document.documentElement && document.documentElement.lang) || '').toLowerCase().replace(/_/g, '-').trim(); } catch { /* ignore */ }
+  if (!tag) {
+    try {
+      const meta = document.querySelector('meta[http-equiv="content-language" i],meta[property="og:locale"]');
+      tag = String((meta && (meta.content || meta.getAttribute('content'))) || '').toLowerCase().replace(/_/g, '-').trim();
+    } catch { /* ignore */ }
+  }
+  if (!tag) return [];
+  if (tag.startsWith('zh-hant') || /^zh-(?:tw|hk|mo)\b/.test(tag)) return ['zh-Hant'];
+  if (tag === 'zh' || tag.startsWith('zh-')) return tag === 'zh' ? ['zh-Hans', 'zh-Hant'] : ['zh-Hans'];
+  if (tag.startsWith('ko')) return ['ko-KR'];
+  if (tag.startsWith('ja')) return ['ja-JP'];
+  if (tag.startsWith('en')) return ['en-US'];
+  if (tag.startsWith('id')) return ['id-ID'];
+  if (tag.startsWith('es')) return ['es-ES'];
+  if (tag.startsWith('it')) return ['it-IT'];
+  if (tag.startsWith('fr')) return ['fr-FR'];
+  if (tag.startsWith('pt')) return ['pt-BR'];
+  if (tag.startsWith('de')) return ['de-DE'];
+  return [];
+}
+
 async function prepareMangaPage(img, index) {
   const source = img.currentSrc || img.src;
   const clean = await resolveCleanSource(img);
@@ -691,7 +730,7 @@ async function prepareMangaPage(img, index) {
     for (const [bandIndex, band] of bands.entries()) {
       const ocrStarted = performance.now();
       const { base64 } = captureOcrBand(clean.element, band, W, H);
-      const response = await sendMessage({ type: 'mt-ocr', image: base64, languages: [] }, 30_000);
+      const response = await sendMessage({ type: 'mt-ocr', image: base64, languages: ocrLanguageHints() }, 30_000);
       const found = Array.isArray(response && response.lines) ? response.lines : [];
       traceDiag('OCR ' + (bandIndex + 1) + '/' + bands.length + ': ' + Math.round(performance.now() - ocrStarted) + ' мс, ' + Math.round(base64.length / 1024) + ' КБ, строк ' + found.length);
       for (const line of found) {

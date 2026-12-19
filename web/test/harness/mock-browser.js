@@ -74,6 +74,7 @@
   ];
   const harness = window.__mtHarness = {
     ocrCalls: 0,
+    ocrLanguages: [],
     siteRequests: 0,
     mangaRequests: 0,
     ocrPages,
@@ -89,7 +90,7 @@
   async function handle(message) {
     switch (message.type) {
       case 'mt-settings-get':
-        return { settings: { sourceLanguage: 'auto', sfx: false } };
+        return { settings: { sourceLanguage: harness.sourceLanguage || 'auto', sfx: false } };
       case 'mt-config-get':
         return {
           config: {
@@ -110,6 +111,7 @@
       case 'mt-ocr': {
         const index = Math.min(harness.ocrCalls, ocrPages.length - 1);
         harness.ocrCalls++;
+        harness.ocrLanguages.push(Array.isArray(message.languages) ? message.languages.slice() : []);
         return delay(35, { lines: ocrPages[index].map(line => ({ ...line })), width: 800, height: 1400 });
       }
       case 'mt-translate-batch': {
