@@ -3576,10 +3576,20 @@ function refreshMode() {
   }
 }
 
-function scheduleDetect() {
-  if (detectTimer) return;
+let detectTimerWait = Infinity;
+function scheduleDetect(waitOverride) {
   const fastSite = siteAutoForOrigin() && pageMode !== 'manga' && pageMode !== 'novel';
-  detectTimer = setTimeout(() => { detectTimer = 0; refreshMode(); }, fastSite ? 60 : 250);
+  const wait = typeof waitOverride === 'number' ? waitOverride : (fastSite ? 60 : 250);
+  if (detectTimer) {
+    if (wait >= detectTimerWait) return;
+    clearTimeout(detectTimer);
+  }
+  detectTimerWait = wait;
+  detectTimer = setTimeout(() => {
+    detectTimer = 0;
+    detectTimerWait = Infinity;
+    refreshMode();
+  }, wait);
 }
 
 /** Self-test of the native pipeline: renders a small image with text and asks Vision to read it. */
@@ -3736,15 +3746,23 @@ async function initContent() {
     // Microtask fast path for carousels/tickers: apply already-known
     // translations before the browser paints the changed text node.
     const textChanged = mutations.some(m => m.type === 'characterData' || m.type === 'childList');
+    // Carousels often show/hide pre-existing slides by toggling a class or
+    // style/hidden/aria-hidden instead of changing text. Without observing
+    // these, newly visible Chinese slides stayed untranslated forever.
+    const visibilityChanged = mutations.some(m => m.type === 'attributes' &&
+      (m.attributeName === 'class' || m.attributeName === 'style' || m.attributeName === 'hidden' || m.attributeName === 'aria-hidden'));
     if (textChanged && siteAutoForOrigin() && pageMode !== 'manga' && pageMode !== 'novel' && !busy && !siteRunning) {
       try {
         if (siteTranslationCache.size) applyCachedSiteUpdates();
       } catch { /* ignore */ }
     }
-    scheduleDetect();
+    // Attribute changes (animations, scroll effects) are checked on a short
+    // debounce instead of scanning the DOM on every frame.
+    if (textChanged) scheduleDetect();
+    else if (visibilityChanged) scheduleDetect(120);
   }).observe(target, {
     childList: true, subtree: true, attributes: true, characterData: true,
-    attributeFilter: ['src', 'srcset', 'data-src', 'data-srcset', 'data-original', 'data-original-src', 'data-lazy', 'data-lazy-src', 'data-lazy-srcset', 'data-url', 'data-image', 'data-full', 'data-page']
+    attributeFilter: ['src', 'srcset', 'data-src', 'data-srcset', 'data-original', 'data-original-src', 'data-lazy', 'data-lazy-src', 'data-lazy-srcset', 'data-url', 'data-image', 'data-full', 'data-page', 'class', 'style', 'hidden', 'aria-hidden']
   });
 }
 
