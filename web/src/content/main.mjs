@@ -1425,26 +1425,28 @@ async function initContent() {
   }, 500);
   const target = document.body || document.documentElement;
   const VISIBILITY_ATTRS = new Set(['class', 'style', 'hidden', 'aria-hidden', 'aria-selected', 'aria-expanded', 'aria-current', 'open', 'data-state', 'data-active', 'data-selected']);
+  const TEXT_ATTRS = new Set(['placeholder', 'title', 'aria-label', 'value']);
   new MutationObserver(mutations => {
     // Microtask fast path for carousels/tickers: apply already-known
     // translations before the browser paints the changed text node.
     const textChanged = mutations.some(m => m.type === 'characterData' || m.type === 'childList');
+    const attrTextChanged = mutations.some(m => m.type === 'attributes' && TEXT_ATTRS.has(m.attributeName));
     // Carousels often show/hide pre-existing slides by toggling a class or
     // style/hidden/aria-hidden instead of changing text. Without observing
     // these, newly visible Chinese slides stayed untranslated forever.
     const visibilityChanged = mutations.some(m => m.type === 'attributes' && VISIBILITY_ATTRS.has(m.attributeName));
-    if (textChanged && siteAutoForOrigin() && pageMode !== 'manga' && pageMode !== 'novel' && !busy && !siteRunning) {
+    if ((textChanged || attrTextChanged) && siteAutoForOrigin() && pageMode !== 'manga' && pageMode !== 'novel' && !busy && !siteRunning) {
       try {
         if (siteTranslationCache.size) applyCachedSiteUpdates();
       } catch { /* ignore */ }
     }
     // Attribute changes (animations, scroll effects) are checked on a short
     // debounce instead of scanning the DOM on every frame.
-    if (textChanged) scheduleDetect();
+    if (textChanged || attrTextChanged) scheduleDetect();
     else if (visibilityChanged) scheduleDetect(120);
   }).observe(target, {
     childList: true, subtree: true, attributes: true, characterData: true,
-    attributeFilter: ['src', 'srcset', 'data-src', 'data-srcset', 'data-original', 'data-original-src', 'data-lazy', 'data-lazy-src', 'data-lazy-srcset', 'data-url', 'data-image', 'data-full', 'data-page', 'class', 'style', 'hidden', 'aria-hidden', 'aria-selected', 'aria-expanded', 'aria-current', 'open', 'data-state', 'data-active', 'data-selected']
+    attributeFilter: ['src', 'srcset', 'data-src', 'data-srcset', 'data-original', 'data-original-src', 'data-lazy', 'data-lazy-src', 'data-lazy-srcset', 'data-url', 'data-image', 'data-full', 'data-page', 'class', 'style', 'hidden', 'aria-hidden', 'aria-selected', 'aria-expanded', 'aria-current', 'open', 'data-state', 'data-active', 'data-selected', 'placeholder', 'title', 'aria-label', 'value']
   });
 }
 

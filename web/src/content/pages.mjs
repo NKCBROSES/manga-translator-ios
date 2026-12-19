@@ -701,17 +701,14 @@ function ocrLanguageHints() {
     } catch { /* ignore */ }
   }
   if (!tag) return [];
+  // Page-declared hints are used only for CJK scripts: they resolve the
+  // Chinese/Japanese kanji ambiguity. For English/European pages blind
+  // Vision auto-detect is already reliable and safer when a site mislabels
+  // its UI language while hosting manga in another language.
   if (tag.startsWith('zh-hant') || /^zh-(?:tw|hk|mo)\b/.test(tag)) return ['zh-Hant'];
   if (tag === 'zh' || tag.startsWith('zh-')) return tag === 'zh' ? ['zh-Hans', 'zh-Hant'] : ['zh-Hans'];
   if (tag.startsWith('ko')) return ['ko-KR'];
   if (tag.startsWith('ja')) return ['ja-JP'];
-  if (tag.startsWith('en')) return ['en-US'];
-  if (tag.startsWith('id')) return ['id-ID'];
-  if (tag.startsWith('es')) return ['es-ES'];
-  if (tag.startsWith('it')) return ['it-IT'];
-  if (tag.startsWith('fr')) return ['fr-FR'];
-  if (tag.startsWith('pt')) return ['pt-BR'];
-  if (tag.startsWith('de')) return ['de-DE'];
   return [];
 }
 
