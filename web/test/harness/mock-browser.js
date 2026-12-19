@@ -77,6 +77,7 @@
     ocrLanguages: [],
     siteRequests: 0,
     mangaRequests: 0,
+    profileRequests: 0,
     ocrPages,
     siteDictionary,
     mangaDictionary,
@@ -105,6 +106,7 @@
           url: 'mock://config'
         };
       case 'mt-profile-ensure':
+        harness.profileRequests++;
         return { profile: { version: 1, seriesTitle: message.seriesTitle || '', genres: ['мурим'], terminology: [] } };
       case 'mt-log-upload':
         return { url: 'https://example.test/log', channel: false };
@@ -123,6 +125,10 @@
         if (harness.dropNextMangaItems) {
           harness.dropNextMangaItems = false;
           return delay(60, { items: [], route: 'Mock dropped response' });
+        }
+        if (harness.blankNextMangaResponse) {
+          harness.blankNextMangaResponse = false;
+          return delay(60, undefined);
         }
         const blocks = Array.isArray(message.blocks) ? message.blocks : [];
         const items = blocks.map(block => ({

@@ -10,6 +10,11 @@ const STORE_PROFILE_PREFIX = 'mt-profile:';
 const STORE_CUSTOM_SITES = 'mt-custom-sites';
 const STORE_SITE_CACHE = 'mt-site-cache';
 const pendingProfiles = new Map();
+// Tracks active/recent model translation work so optional series-profile
+// generation waits for an idle moment and never competes for provider quota
+// with the page the user is waiting for.
+let activeTranslationJobs = 0;
+let lastTranslationActivityAt = 0;
 // Translation quality/speed priority: Gemini Flash with LOW thinking is fast
 // and handles Russian literary style best; Groq is the fast fallback, etc.
 const PROVIDER_PRIORITY = { gemini: 0, groq: 1, openrouter: 2, cloudflare: 3, cohere: 4 };
@@ -291,7 +296,11 @@ async function listKeyAccountIds() {
   } catch { return new Set(); }
 }
 
-async function callModelWithFallback(prompt, maxTokens) {
+async function callModelWithFallback(prompt, maxTokens, options = {}) {
+  const perCallTimeoutMs = Math.max(6000, Number(options.perCallTimeoutMs) || 18_000);
+  const totalTimeoutMs = Math.max(perCallTimeoutMs, Number(options.totalTimeoutMs) || 24_000);
+  const startedAt = Date.now();
+  let budgetExhausted = false;
   const available = (await loadKeysMeta()).filter(meta => meta && meta.enabled !== false && PROVIDERS[meta.provider]);
   const ranked = available.map((meta, index) => ({ meta, index })).sort((a, b) => {
     const rank = (PROVIDER_PRIORITY[a.meta.provider] ?? 9) - (PROVIDER_PRIORITY[b.meta.provider] ?? 9);
@@ -308,6 +317,7 @@ async function callModelWithFallback(prompt, maxTokens) {
   const truncatedKeys = [];
   let truncated = false;
   for (let attempt = 0; attempt < 2; attempt++) {
+    if (budgetExhausted) break;
     const now = Date.now();
     let attempted = 0;
     let nextWake = Infinity;
@@ -315,6 +325,8 @@ async function callModelWithFallback(prompt, maxTokens) {
       const providerName = PROVIDERS[meta.provider].name;
       const cool = cooldowns.get(meta.id) || 0;
       if (cool > now) { nextWake = Math.min(nextWake, cool); continue; }
+      const remaining = totalTimeoutMs - (Date.now() - startedAt);
+      if (remaining < 1500) { budgetExhausted = true; break; }
       const key = await getKeySecret(meta.id).catch(() => null);
       if (!key) { errors.push(providerName + ': ключ не найден в связке ключей, добавьте его заново'); continue; }
       let route;
@@ -323,7 +335,7 @@ async function callModelWithFallback(prompt, maxTokens) {
       const label = providerName + ' · ' + route.model;
       attempted++;
       try {
-        const result = await callProvider(route, prompt, maxTokens, { timeoutMs: 50_000 });
+        const result = await callProvider(route, prompt, maxTokens, { timeoutMs: Math.min(perCallTimeoutMs, remaining) });
         // Keys that rejected this request as too large are skipped for the
         // next batches (they stay eligible if this was the only working route).
         for (const keyId of truncatedKeys) cooldowns.set(keyId, Date.now() + 90_000);
@@ -353,8 +365,11 @@ async function callModelWithFallback(prompt, maxTokens) {
         errors.push(label + ': ' + (error.message || 'ошибка запроса'));
       }
     }
+    if (budgetExhausted) break;
     if (attempted === 0 && nextWake !== Infinity && nextWake - Date.now() <= 25_000) {
-      await sleep(Math.max(600, nextWake - Date.now() + 150));
+      const wait = Math.max(600, nextWake - Date.now() + 150);
+      if (Date.now() + wait - startedAt > totalTimeoutMs) { budgetExhausted = true; break; }
+      await sleep(wait);
       continue;
     }
     if (nextWake !== Infinity) {
@@ -415,6 +430,17 @@ async function editLiteraryChunk(items, chunk, profileText) {
 }
 
 async function handleTranslateBatch(msg) {
+  activeTranslationJobs++;
+  lastTranslationActivityAt = Date.now();
+  try {
+    return await handleTranslateBatchInner(msg);
+  } finally {
+    lastTranslationActivityAt = Date.now();
+    activeTranslationJobs = Math.max(0, activeTranslationJobs - 1);
+  }
+}
+
+async function handleTranslateBatchInner(msg) {
   const blocks = (Array.isArray(msg.blocks) ? msg.blocks : [])
     .filter(block => block && typeof block.id === 'string' && typeof block.text === 'string' && block.text.trim())
     .map(block => ({ id: block.id, text: block.text.trim() }));
@@ -440,12 +466,6 @@ async function handleTranslateBatch(msg) {
     const profileKey = STORE_PROFILE_PREFIX + seriesKey;
     const profileData = await browser.storage.local.get(profileKey);
     profile = profileData[profileKey] || null;
-    if (!profile && pendingProfiles.has(seriesKey)) {
-      profile = await Promise.race([
-        pendingProfiles.get(seriesKey).catch(() => null),
-        sleep(1800).then(() => null)
-      ]);
-    }
   } catch { /* translation still works without a profile */ }
   const profileText = profile ? profileForPrompt(profile) : '';
 
@@ -593,6 +613,12 @@ function ensureSeriesProfile(seriesKey, info) {
   const job = (async () => {
     const stored = await browser.storage.local.get(storageKey).catch(() => ({}));
     if (stored && stored[storageKey] && stored[storageKey].version === 1) return stored[storageKey];
+    // Optional profile building yields to active/recent page translation.
+    const idleStarted = Date.now();
+    while (activeTranslationJobs > 0 || Date.now() - lastTranslationActivityAt < 8000) {
+      if (Date.now() - idleStarted > 180_000) break;
+      await sleep(1000);
+    }
     const seriesTitle = typeof info.seriesTitle === 'string' ? info.seriesTitle.trim().slice(0, 180) : '';
     const profileInfo = {
       seriesKey: key,
@@ -608,7 +634,7 @@ function ensureSeriesProfile(seriesKey, info) {
     let rawProfile = null;
     try {
       const prompt = buildSeriesProfilePrompt(profileInfo, research.text);
-      const response = await callModelWithFallback(prompt, 3000);
+      const response = await callModelWithFallback(prompt, 3000, { perCallTimeoutMs: 12_000, totalTimeoutMs: 14_000 });
       rawProfile = extractJsonObject(response.text);
     } catch { /* deterministic genre profile below */ }
     const profile = sanitizeSeriesProfile(rawProfile, profileInfo, research);
@@ -623,8 +649,19 @@ function ensureSeriesProfile(seriesKey, info) {
 async function handleProfileEnsure(msg) {
   const key = cleanProfileSeriesKey(msg.seriesKey);
   if (!key) throw Object.assign(new Error('Не указан ключ серии для профиля.'), { status: 400 });
-  const profile = await ensureSeriesProfile(key, msg);
-  return { profile };
+  const storageKey = STORE_PROFILE_PREFIX + key;
+  const stored = await browser.storage.local.get(storageKey).catch(() => ({}));
+  if (stored && stored[storageKey] && stored[storageKey].version === 1) {
+    return { profile: stored[storageKey] };
+  }
+  // Start the job and answer within a few seconds. On a slow network the
+  // profile keeps building in the background and is saved for next time;
+  // the page translation must never wait on optional Wikipedia/LLM research.
+  const job = ensureSeriesProfile(key, msg);
+  return Promise.race([
+    job.then(profile => ({ profile })).catch(() => ({ queued: true })),
+    sleep(6000).then(() => ({ queued: true }))
+  ]);
 }
 
 async function handleProfileGet(msg) {

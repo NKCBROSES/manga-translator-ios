@@ -2436,6 +2436,11 @@ function sendMessage(message, timeoutMs = 60_000) {
         reject(Object.assign(new Error(response.error), {
           code: response.code, status: response.status, retryAt: response.retryAt
         }));
+      } else if (response === undefined || response === null) {
+        // Safari sometimes resolves sendMessage with undefined when the
+        // background page drops a long request. Treat it as an error instead
+        // of crashing later on `response.items` / `response.translations`.
+        reject(Object.assign(new Error('Фоновая часть расширения не вернула ответ. Попробуйте ещё раз.'), { code: 'empty-response' }));
       } else resolve(response);
     };
     const fail = error => {
@@ -3075,11 +3080,14 @@ function requestSeriesProfile(seriesKeyOverride, seriesTitleOverride, chapterTit
     seriesTitle: seriesTitleOverride || comicSeriesTitle(document.title) || document.title || DOMAIN,
     chapterTitle: chapterTitleOverride || String(document.title || '').trim().slice(0, 180),
     description, heading, ogTitle, domain: DOMAIN, url: location.href
-  }, 35_000).then(() => traceDiag('Профиль серии: готов'))
-    .catch(error => {
-      profileRequestedKey = '';
-      traceDiag('Профиль серии: ошибка · ' + ((error && error.message) || error));
-    });
+  }, 15_000).then(response => {
+    if (response && response.queued) traceDiag('Профиль серии: поставлен в очередь');
+    else if (response && response.profile) traceDiag('Профиль серии: готов');
+    else { profileRequestedKey = ''; traceDiag('Профиль серии: пустой ответ, повторим позже'); }
+  }).catch(error => {
+    profileRequestedKey = '';
+    traceDiag('Профиль серии: ошибка · ' + ((error && error.message) || error));
+  });
 }
 
 function addUnplaced(item, pageNumber) {
@@ -3139,7 +3147,7 @@ async function translateManga(job, options = {}) {
   const total = pending.length;
   const jobStarted = performance.now();
   traceDiag('Старт перевода: загружено страниц ' + total + ' из ' + all.length + (auto ? ' (авто)' : ''));
-  let done = 0, failed = 0, jobLogSent = false;
+  let done = 0, failed = 0, jobLogSent = false, lastErrorText = '';
   // If the first frames take longer than 25 s, upload the diagnostic journal
   // automatically so the maintainer can see the actual stage/timings without
   // the user having to find and copy a link.
@@ -3150,7 +3158,9 @@ async function translateManga(job, options = {}) {
   const seriesKey = seriesKeyFor({ domain: DOMAIN, pathname: location.pathname, title: document.title, mode: 'manga' });
   const seriesTitle = comicSeriesTitle(document.title) || document.title || DOMAIN;
   const chapterTitle = String(document.title || '').trim().slice(0, 180);
-  requestSeriesProfile(seriesKey, seriesTitle, chapterTitle);
+  // The series profile is requested after the translation job finishes (see
+  // startTranslation finally) and built while idle, so its model call never
+  // competes with the first chapter's translation quota.
   // Start with one page so the very first frame appears in seconds, then grow
   // quickly to big batches (1 → 4 → 12 → 28 → 48 pages): fewer model
   // round-trips, more chapter context per request and fewer repeated system
@@ -3251,11 +3261,15 @@ async function translateManga(job, options = {}) {
         const response = await sendMessage({
           type: 'mt-translate-batch', mode: 'manga', seriesKey, seriesTitle,
           chapterUrl: location.href, chapterTitle, blocks, sourceLanguage: settings.sourceLanguage
-        }, 150_000);
-        for (const item of response.items || []) translations.set(item.id, item);
+        }, 60_000);
+        if (!response || !Array.isArray(response.items)) {
+          throw Object.assign(new Error('Сервис перевода вернул пустой ответ.'), { code: 'empty-response' });
+        }
+        for (const item of response.items) translations.set(item.id, item);
         route = response.route || '';
-        traceDiag('Текст: ' + blocks.length + ' фрагм. → ' + (response.items || []).length + ' переводов за ' + Math.round(performance.now() - started) + ' мс · ' + (route || '?'));
+        traceDiag('Текст: ' + blocks.length + ' фрагм. → ' + response.items.length + ' переводов за ' + Math.round(performance.now() - started) + ' мс · ' + (route || '?'));
       } catch (error) {
+        lastErrorText = (error && error.message) || '';
         for (const page of prepared) {
           failed++;
           processed.set(page.img, { src: page.source, at: Date.now(), error: 'translate' });
@@ -3332,7 +3346,7 @@ async function translateManga(job, options = {}) {
     let logUrl = '';
     try { logUrl = await uploadLog('prepare-failed'); }
     catch (error) { traceDiag('Отправка лога: ошибка · ' + ((error && error.message) || error)); }
-    throw new Error('Не удалось перевести страницы. Проверьте настройки и попробуйте ещё раз.' + (logUrl ? ' Лог отправлен: ' + logUrl : ''));
+    throw new Error((lastErrorText ? lastErrorText + ' ' : 'Не удалось перевести страницы. ') + 'Проверьте настройки и нажмите кнопку ещё раз.' + (logUrl ? ' Лог отправлен: ' + logUrl : ''));
   }
   const unplacedCount = unplacedItems.length;
   const jobSeconds = ((performance.now() - jobStarted) / 1000).toFixed(1);
@@ -3484,7 +3498,6 @@ async function translateNovel(job) {
   const seriesKey = seriesKeyFor({ domain: DOMAIN, pathname: location.pathname, title: document.title, mode: 'novel' });
   const seriesTitle = comicSeriesTitle(document.title) || document.title || DOMAIN;
   const chapterTitle = String(document.title || '').trim().slice(0, 180);
-  requestSeriesProfile(seriesKey, seriesTitle, chapterTitle);
   const total = records.length;
   const jobStarted = performance.now();
   let translated = 0;
@@ -3507,12 +3520,16 @@ async function translateNovel(job) {
         type: 'mt-translate-batch', mode: 'novel', seriesKey, seriesTitle,
         chapterUrl: location.href, chapterTitle, sourceLanguage: settings.sourceLanguage,
         blocks: chunk.map(record => ({ id: record.id, text: record.text }))
-      }, 120_000);
+      }, 60_000);
     } catch (error) {
       notify(((error && error.message) || 'Ошибка перевода') + ' Готовые абзацы остались на месте.', 6500);
       return;
     }
-    const map = new Map((response.items || []).map(item => [item.id, item]));
+    if (!response || !Array.isArray(response.items)) {
+      notify('Сервис перевода вернул пустой ответ. Готовые абзацы остались на месте.', 6500);
+      return;
+    }
+    const map = new Map(response.items.map(item => [item.id, item]));
     for (const record of chunk) {
       const t = map.get(record.id);
       if (!t || !t.ru || !t.ru.trim()) continue;
@@ -3583,6 +3600,12 @@ async function startTranslation(options = {}) {
     currentAbort = null;
     if (job.aborted) notify('Перевод остановлен. Готовые страницы остались на месте.', 4000);
     if (useSite) setTimeout(scheduleAutoSiteCheck, 80);
+    else if (!job.aborted && (pageMode === 'manga' || pageMode === 'novel')) {
+      // Build the persistent series profile only after the translation job
+      // finished; it is queued in the background and runs while the reader is
+      // idle, so its model call never competes with the first pages.
+      setTimeout(() => requestSeriesProfile(), 300);
+    }
   }
 }
 
@@ -3608,9 +3631,6 @@ function refreshMode() {
   if (supported) {
     button.hidden = false;
     placeButton();
-    // Build the series profile (Wikipedia + model genre/term knowledge) while
-    // the reader is still on the page, so the first translation already uses it.
-    if (pageMode === 'manga' || pageMode === 'novel') requestSeriesProfile();
     // Paginated readers change <img src> / URL without scrolling: react to
     // DOM mutations immediately instead of waiting for the timer tick.
     if (autoFollow) followTick();
