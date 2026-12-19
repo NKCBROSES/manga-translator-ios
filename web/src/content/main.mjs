@@ -758,7 +758,14 @@ async function translateManga(job, options = {}) {
   if (!pending.length) {
     if (auto) return;
     const unloaded = all.some(img => img.isConnected && !img.naturalWidth);
-    notify(unloaded ? 'Видимые страницы переведены. Листайте дальше — новые страницы переведутся автоматически.' : 'Все страницы главы переведены.', 4500);
+    if (unloaded) {
+      // Never report success for pages that are not loaded yet: start
+      // auto-follow so they are translated as soon as the images appear.
+      notify('Страницы ещё загружаются. Переведу их автоматически, как только изображения появятся.', 5000);
+      if (!options.single && !autoFollow) startFollowing();
+      return;
+    }
+    notify('Все страницы главы переведены.', 4500);
     if (!options.single && !autoFollow) startFollowing();
     return;
   }
@@ -948,6 +955,12 @@ async function translateManga(job, options = {}) {
     notify('Перевод главы · ' + done + ' из ' + total + (route ? ' · ' + route : ''), 0);
   }
   if (job.aborted) return;
+  if (!done && !failed) {
+    const unloaded = all.some(img => img.isConnected && !img.naturalWidth);
+    throw new Error(unloaded
+      ? 'Страницы ещё не загрузились. Подождите немного и нажмите кнопку ещё раз.'
+      : 'Не удалось подготовить страницы к переводу. Нажмите кнопку ещё раз.');
+  }
   if (!done && failed) {
     let logUrl = '';
     try { logUrl = await uploadLog('prepare-failed'); }
@@ -1411,6 +1424,7 @@ async function initContent() {
     if (location.href !== lastSeenHref) { lastSeenHref = location.href; scheduleDetect(); }
   }, 500);
   const target = document.body || document.documentElement;
+  const VISIBILITY_ATTRS = new Set(['class', 'style', 'hidden', 'aria-hidden', 'aria-selected', 'aria-expanded', 'aria-current', 'open', 'data-state', 'data-active', 'data-selected']);
   new MutationObserver(mutations => {
     // Microtask fast path for carousels/tickers: apply already-known
     // translations before the browser paints the changed text node.
@@ -1418,8 +1432,7 @@ async function initContent() {
     // Carousels often show/hide pre-existing slides by toggling a class or
     // style/hidden/aria-hidden instead of changing text. Without observing
     // these, newly visible Chinese slides stayed untranslated forever.
-    const visibilityChanged = mutations.some(m => m.type === 'attributes' &&
-      (m.attributeName === 'class' || m.attributeName === 'style' || m.attributeName === 'hidden' || m.attributeName === 'aria-hidden'));
+    const visibilityChanged = mutations.some(m => m.type === 'attributes' && VISIBILITY_ATTRS.has(m.attributeName));
     if (textChanged && siteAutoForOrigin() && pageMode !== 'manga' && pageMode !== 'novel' && !busy && !siteRunning) {
       try {
         if (siteTranslationCache.size) applyCachedSiteUpdates();
@@ -1431,7 +1444,7 @@ async function initContent() {
     else if (visibilityChanged) scheduleDetect(120);
   }).observe(target, {
     childList: true, subtree: true, attributes: true, characterData: true,
-    attributeFilter: ['src', 'srcset', 'data-src', 'data-srcset', 'data-original', 'data-original-src', 'data-lazy', 'data-lazy-src', 'data-lazy-srcset', 'data-url', 'data-image', 'data-full', 'data-page', 'class', 'style', 'hidden', 'aria-hidden']
+    attributeFilter: ['src', 'srcset', 'data-src', 'data-srcset', 'data-original', 'data-original-src', 'data-lazy', 'data-lazy-src', 'data-lazy-srcset', 'data-url', 'data-image', 'data-full', 'data-page', 'class', 'style', 'hidden', 'aria-hidden', 'aria-selected', 'aria-expanded', 'aria-current', 'open', 'data-state', 'data-active', 'data-selected']
   });
 }
 
