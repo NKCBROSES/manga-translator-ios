@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>第6话 - 测试漫画 - 腾讯动漫</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; background: #eef0f5; color: #1c2434; font: 15px/1.45 "Microsoft YaHei", system-ui, sans-serif; }
+    .phone { max-width: 500px; margin: 0 auto; background: #fff; min-height: 100vh; }
+    h1 { font-size: 16px; margin: 10px 14px 8px; }
+    .comic-pic-list { margin: 0; padding: 0; list-style: none; }
+    .comic-pic-item { position: relative; line-height: 0; }
+    .comic-pic-box { position: relative; }
+    .comic-pic { display: block; width: 100%; height: auto; }
+    .pic-unloaded .comic-pic-box { display: none; }
+  </style>
+  <script src="mock-browser.js"></script>
+  <script src="content.js" defer></script>
+</head>
+<body>
+  <div class="phone">
+    <h1>第6话</h1>
+    <section class="comic-pic-area">
+      <section class="comic-pic-list-all" id="pages"></section>
+    </section>
+  </div>
+  <script>
+    (function () {
+      const W = 800, H = 1400;
+      function makePage(n) {
+        const c = document.createElement('canvas'); c.width = W; c.height = H;
+        const x = c.getContext('2d');
+        const grad = x.createLinearGradient(0, 0, W, H);
+        grad.addColorStop(0, n % 2 ? '#17233d' : '#3b1d2b'); grad.addColorStop(1, '#0d1220');
+        x.fillStyle = grad; x.fillRect(0, 0, W, H);
+        x.fillStyle = '#00000022'; x.fillRect(0, 0, W, H);
+        const texts = ['이 기술은 네 몸을 깨운다', '你必须成为炼金炉', '修行を続けろ'];
+        for (const [cy, text] of [[240, texts[0]], [640, texts[1]], [1020, texts[2]]]) {
+          x.beginPath(); x.ellipse(400, cy, 260, 110, 0, 0, Math.PI * 2);
+          x.fillStyle = '#fff'; x.fill(); x.lineWidth = 7; x.strokeStyle = '#111'; x.stroke();
+          x.fillStyle = '#111'; x.font = 'bold 30px "Microsoft YaHei", sans-serif'; x.textAlign = 'center'; x.textBaseline = 'middle';
+          x.fillText(text, 400, cy + 2);
+        }
+        x.fillStyle = '#fff'; x.font = 'bold 44px sans-serif'; x.fillText((n + 1) + '/10', W - 110, 70);
+        return c.toDataURL('image/jpeg', 0.9);
+      }
+      const pages = [];
+      for (let i = 0; i < 10; i++) pages.push(makePage(i));
+      window.__mtHarness.pages = pages;
+      const root = document.getElementById('pages');
+      const ul = document.createElement('ul'); ul.className = 'comic-pic-list';
+      pages.forEach((url, i) => {
+        const li = document.createElement('li');
+        li.className = 'comic-pic-item pic-unloaded';
+        li.dataset.index = String(i + 1);
+        li.innerHTML = '<div class="comic-pic-box"><img class="comic-pic" data-src="' + url + '"></div>';
+        ul.appendChild(li);
+      });
+      root.appendChild(ul);
+      window.__mtLoadPage = function (i) {
+        const li = ul.children[i]; if (!li) return null;
+        li.classList.remove('pic-unloaded');
+        const img = li.querySelector('img');
+        if (!img.getAttribute('src')) img.src = img.getAttribute('data-src');
+        return li;
+      };
+      window.__mtLoadAll = function () { for (let i = 0; i < ul.children.length; i++) window.__mtLoadPage(i); };
+    })();
+  </script>
+</body>
+</html>

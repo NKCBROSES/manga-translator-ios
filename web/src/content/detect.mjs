@@ -236,11 +236,30 @@ function comicImages(includePending = false) {
   }
   const pepper = DOMAIN === 'peppercarrot.com' && PEPPER_EPISODE.test(location.pathname);
   const selector = pepper ? '.webcomic-page img[title^="Page "]' : activeMangaSelector();
-  const collect = (list, pending) => [...list].filter(img => img instanceof HTMLImageElement && visible(img) &&
-    (isComicPage(img) || (pending && hasDeferredImage(img))) && isRealPageImage(img, Boolean(pending && !img.naturalWidth)));
+  const collect = (list, pending, trustSelector = false) => [...list].filter(img => {
+    if (!(img instanceof HTMLImageElement)) return false;
+    // Full-chapter prefetch: lazy readers (e.g. m.ac.qq.com) keep not-yet-
+    // loaded page images in the DOM with data-src and zero size. Include them
+    // when they sit inside a trusted reader container/selector so the whole
+    // chapter can be downloaded, OCR'd and translated up front.
+    if (pending && hasDeferredImage(img)) {
+      if (img.closest(NON_PAGE_SELECTOR)) return false;
+      const sized = visible(img) && img.getBoundingClientRect().width >= 160;
+      if (!img.naturalWidth || !sized) {
+        try {
+          if (trustSelector || img.closest(STRICT_READER_CONTAINER)) return true;
+          if (READER_SELECTOR && img.matches(READER_SELECTOR)) return true;
+          if (CUSTOM_MANGA_SELECTOR && img.matches(CUSTOM_MANGA_SELECTOR)) return true;
+        } catch { /* ignore */ }
+        return false;
+      }
+    }
+    return visible(img) && (isComicPage(img) || (pending && hasDeferredImage(img))) &&
+      isRealPageImage(img, Boolean(pending && !img.naturalWidth));
+  });
   let selectorNodes = [];
   try { selectorNodes = document.querySelectorAll(selector); } catch { selectorNodes = []; }
-  const strong = collect(selectorNodes, includePending);
+  const strong = collect(selectorNodes, includePending, true);
   if (strong.length || pepper || READER_SELECTOR) return strong;
   // Lazy/obscure selectors: accept page-like images by class/id/alt/src hints.
   const hinted = collect([...document.images].filter(isPageLikeImage), includePending);

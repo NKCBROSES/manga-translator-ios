@@ -13,6 +13,27 @@ const CJK_KANA_HAN = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/;
 // ---------------------------------------------------------------------------
 // Clean image source
 
+/** Canonical URL/data identity of a page image (supports lazy data-src pages). */
+export function pageSourceUrl(img) {
+  if (!img) return '';
+  const ds = img.dataset || {};
+  // Ignore 1x1/placeholder src when a lazy data-src exists; once the real
+  // image is loaded currentSrc points to the same URL as data-src.
+  const current = img.naturalWidth >= 40 ? img.currentSrc : '';
+  const candidates = [
+    current, ds.src, ds.original, ds.originalSrc, ds.lazy, ds.lazySrc,
+    ds.url, ds.image, ds.full, img.currentSrc, img.src
+  ];
+  for (const raw of candidates) {
+    if (typeof raw !== 'string' || !raw.trim()) continue;
+    try {
+      const base = (typeof document !== 'undefined' && document.baseURI) || (typeof location !== 'undefined' && location.href) || undefined;
+      return base ? new URL(raw, base).href : raw;
+    } catch { return raw; }
+  }
+  return '';
+}
+
 function isCleanElement(img) {
   try {
     const probe = document.createElement('canvas');
@@ -115,6 +136,12 @@ async function resolveCleanSource(img) {
       }
       if (!dataUrl) throw new Error('нет данных');
       const element = await decodeDataUrl(dataUrl);
+      if (element.naturalWidth < 40 || element.naturalHeight < 40) {
+        // Lazy-loading readers often put a 1x1 transparent pixel in src while
+        // the real page URL sits in data-src. Skip placeholder and try next.
+        traceDiag('Источник: заглушка ' + element.naturalWidth + '×' + element.naturalHeight + ', пробую следующий адрес');
+        continue;
+      }
       return { element, cleanup() {}, width: element.naturalWidth, height: element.naturalHeight };
     } catch (error) {
       lastError = error && error.errors && error.errors.length ? error.errors[0] : error;
@@ -713,7 +740,7 @@ function ocrLanguageHints() {
 }
 
 async function prepareMangaPage(img, index) {
-  const source = img.currentSrc || img.src;
+  const source = pageSourceUrl(img);
   const clean = await resolveCleanSource(img);
   try {
     const W = clean.width, H = clean.height;

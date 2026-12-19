@@ -12,6 +12,24 @@ let overlayClipCounter = 0;
 const overlayParents = new WeakMap();
 const overlayRecords = new Map(); // img -> { source, layer, cleanup, position }
 
+function normalizePageUrl(raw) {
+  if (typeof raw !== 'string' || !raw.trim()) return '';
+  try {
+    const base = (typeof document !== 'undefined' && document.baseURI) || (typeof location !== 'undefined' && location.href) || undefined;
+    return base ? new URL(raw, base).href : raw;
+  } catch { return raw; }
+}
+
+function elementSourceKey(img) {
+  const ds = (img && img.dataset) || {};
+  const current = img && img.naturalWidth >= 40 ? img.currentSrc : '';
+  const candidates = [current, ds.src, ds.original, ds.originalSrc, ds.lazy, ds.lazySrc, ds.url, ds.image, ds.full, img && img.currentSrc, img && img.src];
+  for (const raw of candidates) {
+    if (typeof raw === 'string' && raw.trim()) return normalizePageUrl(raw);
+  }
+  return '';
+}
+
 // Filled by web/build.mjs with the base64-encoded Caveat typeface (OFL).
 // Kept as a placeholder so the source tree stays readable.
 const CAVEAT_FONT_B64 = '__MT_CAVEAT_B64__';
@@ -81,14 +99,15 @@ export function fitText(ctx, options) {
   const {
     phrase, points, center, anchorX, align = 'center', boxWidth, blockHeight,
     mustRead, startSize, strong, italic, family, stretch, maxSizeFactor,
-    proportionList, stepFactor
+    proportionList, stepFactor, maxSize
   } = options;
   const anchor = align === 'left' ? 'start' : align === 'right' ? 'end' : 'middle';
   const x = Number.isFinite(anchorX) ? anchorX : center[0];
+  const sizeCeiling = Number.isFinite(maxSize) && maxSize > 0 ? maxSize : mustRead * 3;
   const fitMax = Math.max(1, Math.floor(Math.min(
     blockHeight * maxSizeFactor,
     boxWidth * 0.45,
-    mustRead * 3
+    sizeCeiling
   )));
   const desired = Number.isFinite(startSize) && startSize > 0 ? Math.round(startSize) : fitMax;
   const top = Math.max(1, Math.min(fitMax, Math.max(desired, Math.min(mustRead, fitMax))));
@@ -174,8 +193,12 @@ function mountOverlay(img, layer, source) {
   parent.append(layer);
   layer.style.cssText = 'position:absolute;pointer-events:none;z-index:1;margin:0;padding:0;border:0;max-width:none;max-height:none;display:block;';
   let frame = 0;
+  const normalizedSource = normalizePageUrl(source);
   function position() {
-    if (!img.isConnected || source !== (img.currentSrc || img.src) || !visible(img)) {
+    // Compare canonical URLs so a lazily loaded <img> whose src was filled
+    // after we prepared it still matches our overlay (source came from
+    // data-src). When the site swaps the image to a different page, hide it.
+    if (!img.isConnected || normalizedSource !== elementSourceKey(img) || !visible(img)) {
       layer.style.display = 'none';
       return;
     }
@@ -250,7 +273,9 @@ export async function renderPageOverlay(page, items, options = {}) {
   const minCssPx = Number(renderCfg.minCssPx) || 12;
   const sansFont = typeof renderCfg.sansFont === 'string' && renderCfg.sansFont ? renderCfg.sansFont : 'Trebuchet MS';
   const titleFont = typeof renderCfg.titleFont === 'string' && renderCfg.titleFont ? renderCfg.titleFont : 'Arial';
-  const screen = (img.getBoundingClientRect && img.getBoundingClientRect().width) || Math.min(window.innerWidth || 390, 390);
+  const imgWidth = (img.getBoundingClientRect && img.getBoundingClientRect().width) || 0;
+  const parentWidth = (img.parentElement && img.parentElement.getBoundingClientRect && img.parentElement.getBoundingClientRect().width) || 0;
+  const screen = imgWidth || parentWidth || Math.min(window.innerWidth || 390, 390);
   const mustRead = Math.ceil(minCssPx * unitsX / Math.max(120, screen));
   const occupied = [];
   let placed = 0;
@@ -259,8 +284,10 @@ export async function renderPageOverlay(page, items, options = {}) {
   for (const item of items) {
     if (!item.ru || !item.ru.trim()) continue;
     const patch = item.erasePatch && typeof item.erasePatch.url === 'string' && item.erasePatch.url ? item.erasePatch : null;
-    if (!item.bubble && !(item.flat && item.background) && !patch) { unplaced.push(item); continue; }
     let points, box, center, letters = 0, flatTitle = false, ink = null, background, palette, lines = [];
+    if (!item.bubble && !patch && !(item.bbox && item.bbox.w > 0 && item.bbox.h > 0) && !(Array.isArray(item.lines) && item.lines.length)) {
+      unplaced.push(item); continue;
+    }
     if (item.bubble) {
       const b = item.bubble;
       points = b.polygon.map(([x, y]) => [sx(x), sy(y)]);
@@ -273,20 +300,17 @@ export async function renderPageOverlay(page, items, options = {}) {
       center = ink && Array.isArray(ink.center) ? [sx(ink.center[0]), sy(ink.center[1])] : [box.x + box.w / 2, box.y + box.h / 2];
       lines = Array.isArray(item.lines) ? item.lines : [];
     } else {
-      points = item.polygon.map(([x, y]) => [sx(x), sy(y)]);
-      box = { x: sx(item.bbox.x), y: sy(item.bbox.y), w: sx(item.bbox.w), h: sy(item.bbox.h) };
+      const fb = item.bbox || { x: 0, y: 0, w: 0.1, h: 0.05 };
+      const poly = Array.isArray(item.polygon) && item.polygon.length >= 3 ? item.polygon
+        : [[fb.x, fb.y], [fb.x + fb.w, fb.y], [fb.x + fb.w, fb.y + fb.h], [fb.x, fb.y + fb.h]];
+      points = poly.map(([x, y]) => [sx(x), sy(y)]);
+      box = { x: sx(fb.x), y: sy(fb.y), w: sx(fb.w), h: sy(fb.h) };
       background = /^#[0-9a-f]{6}$/i.test(item.background || '') ? item.background : '#ffffff';
       palette = ['#161616', '#161616'];
       lines = item.lines || [];
       center = [box.x + box.w / 2, box.y + box.h / 2];
     }
     const area = box.w * box.h;
-    const collides = occupied.some(o => {
-      const overlap = Math.max(0, Math.min(o.x + o.w, box.x + box.w) - Math.max(o.x, box.x)) *
-        Math.max(0, Math.min(o.y + o.h, box.y + box.h) - Math.max(o.y, box.y));
-      return overlap > 0.14 * Math.min(area, o.area);
-    });
-    if (collides) { unplaced.push(item); continue; }
 
     const blockHeight = letters ? box.h * 0.98
       : ink && ink.height ? Math.min(box.h * 0.85, Math.max(box.h * 0.78, sy(ink.height) * 1.2))
@@ -333,7 +357,61 @@ export async function renderPageOverlay(page, items, options = {}) {
         proportionList: [0.92, 0.80, 0.68, 0.56], stepFactor: brush ? 1.04 : 1.06
       });
     }
-    if (!layout) { unplaced.push(item); continue; }
+    if (!layout) {
+      // Last-resort fallback: fit inside an inset rectangle of the block box.
+      // Dropping a translated bubble to the menu left the original Chinese on
+      // the page, so every recognised phrase must be typeset even if its
+      // detected polygon was imperfect or the Russian text is longer.
+      // Free/undetected-bubble blocks have only a thin OCR-line box: expand it
+      // around the same centre so Russian text stays readable instead of
+      // shrinking to a 2-3 px dash.
+      const label = String(item.ru).trim();
+      const estLines = Math.max(1, Math.min(6, Math.ceil(label.length / 16)));
+      const minFont = Math.max(10, Math.min(mustRead, 60));
+      let fx = box.x, fy = box.y, fw = box.w, fh = box.h;
+      const needW = Math.min(unitsX * 0.9, Math.ceil(label.length / estLines) * minFont * 0.62);
+      const needH = estLines * minFont * 1.3;
+      if (!item.bubble || fh < needH || fw < needW) {
+        fw = Math.min(unitsX * 0.9, Math.max(fw, needW));
+        fh = Math.min(unitsY * 0.5, Math.max(fh, needH));
+        fx = Math.max(0, Math.min(unitsX - fw, box.x + box.w / 2 - fw / 2));
+        fy = Math.max(0, Math.min(unitsY - fh, box.y + box.h / 2 - fh / 2));
+      }
+      const inset = 0.08;
+      const rectPoints = [
+        [fx + fw * inset, fy + fh * inset],
+        [fx + fw * (1 - inset), fy + fh * inset],
+        [fx + fw * (1 - inset), fy + fh * (1 - inset)],
+        [fx + fw * inset, fy + fh * (1 - inset)]
+      ];
+      const rectWidth = fw * (1 - inset * 2);
+      const rectHeight = fh * (1 - inset * 2);
+      finalPhrase = String(item.ru);
+      finalStrong = false;
+      finalStretch = 0.82;
+      const rectCenter = [fx + fw / 2, fy + fh / 2];
+      const rectAnchorX = align === 'left' ? fx + fw * inset : align === 'right' ? fx + fw * (1 - inset) : rectCenter[0];
+      const fallbackBase = {
+        phrase: finalPhrase, points: rectPoints, center: rectCenter, anchorX: rectAnchorX, align,
+        boxWidth: rectWidth, blockHeight: rectHeight,
+        startSize: sourceSize || undefined, strong: false, italic, family, stretch: finalStretch,
+        maxSizeFactor: 0.78, stepFactor: brush ? 1.04 : 1.06,
+        maxSize: Math.max(12, sourceSize || mustRead * 2)
+      };
+      layout = fitText(ctx, { ...fallbackBase, mustRead: minFont, proportionList: [0.92, 0.80, 0.68, 0.56] });
+      if (!layout) {
+        layout = fitText(ctx, { ...fallbackBase, mustRead: 1, proportionList: [0.92, 0.80, 0.68, 0.56] });
+      }
+      if (!layout) {
+        // Extreme geometry (zero-width box): place a minimal readable line.
+        const size = Math.max(8, Math.min(40, Math.round(rectHeight * 0.2) || 12));
+        layout = {
+          fontSize: size,
+          runs: [{ line: String(item.ru), baseline: rectCenter[1] + size * 0.35, left: rectCenter[0], right: rectCenter[0], x: rectCenter[0], anchor: 'middle' }],
+          anchor: 'middle', x: rectCenter[0]
+        };
+      }
+    }
     const fontSize = layout.fontSize;
 
     // Erase the original lettering. When the preparation stage produced a

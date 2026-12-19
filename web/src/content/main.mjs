@@ -752,15 +752,23 @@ async function translateManga(job, options = {}) {
   } else {
     const current = currentMangaImage();
     if (auto || !current) {
-      candidates = all.filter(img => img.isConnected && img.naturalWidth > 0 && processed.get(img)?.src !== (img.currentSrc || img.src));
+      candidates = all.filter(img => {
+        if (!img.isConnected) return false;
+        const src = pageSourceUrl(img);
+        if (!src) return false;
+        if (!img.naturalWidth && !hasDeferredImage(img)) return false;
+        return processed.get(img)?.src !== src;
+      });
     } else {
       const start = Math.max(0, all.indexOf(current));
       candidates = [...all.slice(start), ...all.slice(0, start)];
     }
   }
   const pending = candidates.filter(img => {
-    if (!img.isConnected || !img.naturalWidth) return false;
-    const src = img.currentSrc || img.src;
+    if (!img.isConnected) return false;
+    const src = pageSourceUrl(img);
+    if (!src) return false;
+    if (!img.naturalWidth && !hasDeferredImage(img)) return false;
     return processed.get(img)?.src !== src;
   });
   if (!pending.length) {
@@ -825,9 +833,9 @@ async function translateManga(job, options = {}) {
       const img = pending[index];
       prepRunning++;
       (async () => {
-        const src = img.currentSrc || img.src;
+        const src = pageSourceUrl(img);
         try {
-          if (job.aborted || !img.isConnected || !img.naturalWidth || processed.get(img)?.src === src) {
+          if (job.aborted || !img.isConnected || (!img.naturalWidth && !hasDeferredImage(img)) || processed.get(img)?.src === src) {
             recordPrep(index, { skip: true });
             return;
           }
@@ -1043,7 +1051,7 @@ function followTick() {
     if (pageMode !== 'manga') return;
   }
   const freshlyLoaded = comicImages(false).some(img =>
-    img.isConnected && img.naturalWidth > 0 && processed.get(img)?.src !== (img.currentSrc || img.src));
+    img.isConnected && img.naturalWidth > 0 && processed.get(img)?.src !== pageSourceUrl(img));
   if (!freshlyLoaded) return;
   followStarting = true;
   startTranslation({ auto: true })

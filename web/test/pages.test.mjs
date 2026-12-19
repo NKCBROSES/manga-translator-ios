@@ -394,10 +394,17 @@ test('page overlay renders bubbles, brush lettering and free captions in the ori
         polygon: [[0.1, 0.8], [0.6, 0.8], [0.6, 0.9], [0.1, 0.9]],
         bbox: { x: 0.1, y: 0.8, w: 0.5, h: 0.1 },
         erasePatch: { url: 'data:image/png;base64,iVBORw0KGgo=', x: 0.08, y: 0.78, w: 0.54, h: 0.14 }
+      },
+      {
+        text: 'LONG', ru: 'Очень длинная фраза, которая не помещается в крошечный контур облачка.', kind: 'speech', flat: false, halo: true,
+        polygon: [[0.3, 0.35], [0.32, 0.35], [0.32, 0.37], [0.3, 0.37]],
+        bbox: { x: 0.3, y: 0.35, w: 0.02, h: 0.02 },
+        lines: [{ x: 0.3, y: 0.35, w: 0.02, h: 0.02 }],
+        erasePatch: { url: 'data:image/png;base64,iVBORw0KGgo=', x: 0.28, y: 0.33, w: 0.3, h: 0.2 }
       }
     ];
     const result = await renderPageOverlay({ img, source: img.currentSrc, index: 0, width: 900, height: 1457 }, items, { sfx: false });
-    assert.equal(result.placed, 5, 'all five blocks are typeset; unplaced: ' + JSON.stringify((result.unplaced || []).map(item => item.ru)));
+    assert.equal(result.placed, 6, 'all six blocks are typeset (including a poorly detected small block); unplaced: ' + JSON.stringify((result.unplaced || []).map(item => item.ru)));
     assert.deepEqual(result.unplaced, []);
     assert.ok(result.svg && result.svg.parentNode === parent, 'overlay is mounted on the page');
     const patchImage = collectSvg(result.svg, 'image')[0];
@@ -424,6 +431,9 @@ test('page overlay renders bubbles, brush lettering and free captions in the ori
     assert.ok(rects.some(rect => rect.getAttribute('fill') === '#f5f5f5'), 'free caption background is erased with the sampled paper colour');
     assert.ok(rects.some(rect => rect.getAttribute('fill') === '#241e1b'), 'lettering blocks are masked with their own background');
     assert.ok(texts.some(node => /[А-ЯЁ]{2,}/.test(node.textContent)), 'translated caps stay uppercase');
+    const fallbackText = texts.find(node => /Очень длинная/.test(node.textContent));
+    assert.ok(fallbackText, 'fallback block with an impossible polygon is still typeset');
+    assert.ok(Number(fallbackText.getAttribute('font-size')) >= 10, 'fallback text stays readable instead of shrinking to a 2-3 px dash');
   } finally {
     for (const [name, value] of Object.entries(previous)) {
       if (value === undefined) delete globalThis[name];
