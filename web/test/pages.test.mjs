@@ -426,7 +426,9 @@ test('page overlay renders bubbles, brush lettering and free captions in the ori
     const caption = texts.find(node => node.getAttribute('fill') === '#b22222');
     assert.ok(caption, 'free caption keeps its original ink colour');
     assert.equal(caption.getAttribute('text-anchor'), 'start', 'left-aligned caption stays left-aligned');
-    assert.ok(collectSvg(result.svg, 'clipPath').length >= 1, 'original bubble lettering is erased through a clip of the balloon contour');
+    const bubbleFill = collectSvg(result.svg, 'path').find(node =>
+      node.getAttribute('fill') === '#ffffff' && /^M/.test(node.getAttribute('d') || ''));
+    assert.ok(bubbleFill, 'whole flat balloon contour is filled with its paper colour so every original glyph is erased');
     const rects = collectSvg(result.svg, 'rect');
     assert.ok(rects.some(rect => rect.getAttribute('fill') === '#f5f5f5'), 'free caption background is erased with the sampled paper colour');
     assert.ok(rects.some(rect => rect.getAttribute('fill') === '#241e1b'), 'lettering blocks are masked with their own background');
@@ -455,4 +457,36 @@ test('detector port still finds a synthetic white balloon with dark lettering', 
     const ink = enclosedInk(pixels, bubbles[0]);
     assert.ok(ink && ink.runs.length > 0);
   }
+});
+
+function paintRect(data, W, x1, y1, x2, y2, color) {
+  for (let y = y1; y <= y2; y++) for (let x = x1; x <= x2; x++) {
+    const i = (y * W + x) * 4;
+    data[i] = color[0]; data[i + 1] = color[1]; data[i + 2] = color[2]; data[i + 3] = 255;
+  }
+}
+
+test('balloon detector accepts wide and top-clipped balloons instead of leaving them to fallback masks', () => {
+  // Wide flat balloon (81% of the page width, taller than half its width):
+  // both were rejected by the old 62%-width / 50%-width-height cutoffs.
+  const W = 320, H = 240;
+  const dark = [28, 32, 46], white = [255, 255, 255], ink = [18, 18, 18];
+  const wide = new Uint8ClampedArray(W * H * 4);
+  paintRect(wide, W, 0, 0, W - 1, H - 1, dark);
+  paintRect(wide, W, 28, 52, 294, 188, ink);
+  paintRect(wide, W, 31, 55, 291, 185, white);
+  for (const row of [78, 108, 138]) paintRect(wide, W, 76, row, 244, row + 15, ink);
+  const wideBubbles = findBubbles({ data: wide, width: W, height: H });
+  assert.ok(wideBubbles.length >= 1, 'wide balloon is detected as an enclosed bubble');
+  assert.ok(wideBubbles.some(bubble => bubble.left > 20 && bubble.right < 300 && bubble.right - bubble.left > W * 0.65));
+
+  // Balloon clipped by the top panel edge (common in vertical manhua pages).
+  const clipped = new Uint8ClampedArray(W * H * 4);
+  paintRect(clipped, W, 0, 0, W - 1, H - 1, dark);
+  paintRect(clipped, W, 86, -1, 234, 128, ink);
+  paintRect(clipped, W, 89, 0, 231, 125, white);
+  for (const row of [34, 62, 90]) paintRect(clipped, W, 118, row, 202, row + 14, ink);
+  const clippedBubbles = findBubbles({ data: clipped, width: W, height: H });
+  assert.ok(clippedBubbles.length >= 1, 'top-edge-clipped balloon is detected');
+  assert.ok(clippedBubbles.some(bubble => bubble.top <= 2));
 });

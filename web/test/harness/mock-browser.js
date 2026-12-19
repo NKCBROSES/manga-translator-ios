@@ -111,10 +111,11 @@
       case 'mt-log-upload':
         return { url: 'https://example.test/log', channel: false };
       case 'mt-ocr': {
-        const index = Math.min(harness.ocrCalls, ocrPages.length - 1);
+        const pages = Array.isArray(harness.ocrPages) && harness.ocrPages.length ? harness.ocrPages : ocrPages;
+        const index = Math.min(harness.ocrCalls, pages.length - 1);
         harness.ocrCalls++;
         harness.ocrLanguages.push(Array.isArray(message.languages) ? message.languages.slice() : []);
-        return delay(35, { lines: ocrPages[index].map(line => ({ ...line })), width: 800, height: 1400 });
+        return delay(Number(harness.ocrDelayMs) >= 0 ? Number(harness.ocrDelayMs) : 35, { lines: pages[index].map(line => ({ ...line })), width: 800, height: 1400 });
       }
       case 'mt-translate-batch': {
         harness.mangaRequests++;
@@ -131,9 +132,10 @@
           return delay(60, undefined);
         }
         const blocks = Array.isArray(message.blocks) ? message.blocks : [];
+        const dictionary = harness.mangaDictionary || mangaDictionary;
         const items = blocks.map(block => ({
           id: block.id,
-          ru: mangaDictionary[block.text.trim()] || ('Перевод: ' + block.text),
+          ru: dictionary[block.text.trim()] || ('Перевод: ' + block.text),
           kind: 'speech'
         }));
         return delay(220, { items, route: 'Mock Gemini 3.8 Flash', memory: {}, chapterSummary: '' });

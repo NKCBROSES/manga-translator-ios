@@ -1,15 +1,15 @@
 {
   "schema": 1,
   "chunk": {
-    "maxChars": 5000,
-    "maxBlocks": 80
+    "maxChars": 2200,
+    "maxBlocks": 32
   },
   "prompt": {
     "extraRules": ""
   },
   "memory": {
-    "promptChars": 7000,
-    "recentChaptersInPrompt": 14
+    "promptChars": 3000,
+    "recentChaptersInPrompt": 6
   },
   "render": {
     "minCssPx": 12,

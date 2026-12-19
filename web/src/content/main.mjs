@@ -10,7 +10,6 @@ let menu = null;
 let pageMode = null;
 let busy = false;
 let currentAbort = null;
-let processed = new Map();           // img -> { src, at, placed, unplaced, error? }
 let unplacedItems = [];              // [{ ru, source, kind, page }]
 let novelRecords = [];               // [{ el, original, id }]
 let autoFollow = false;              // continue translating pages loaded while scrolling
@@ -731,277 +730,538 @@ function addUnplaced(item, pageNumber) {
   unplacedItems.push({ ru, source, kind: item.kind || 'speech', page: pageNumber });
 }
 
+// Page and translation state are keyed by the canonical page image URL, not by
+// the <img> element. Lazy readers may recreate DOM nodes or throw away/restore
+// images while scrolling; the cache lets the same translation be mounted again
+// instantly without another OCR pass or model request.
+let pageStateSeq = 0;
+const pageStates = new Map(); // canonical page URL -> state
+const overlayRenderingImgs = new WeakSet();
+let overlaySyncTimer = 0;
+let overlaySyncRunning = false;
+let autoRetryAfter = 0;
+let autoRetryStep = 0;
+
+function updateStateResult(state) {
+  const missing = [];
+  const items = [];
+  for (const block of state.page.blocks) {
+    const translation = state.translations.get(block.localId);
+    if (!translation || !translation.ru || !String(translation.ru).trim()) {
+      missing.push(block);
+      continue;
+    }
+    if (translation.kind === 'sfx' && !settings.sfx) continue;
+    items.push({ ...block, ru: String(translation.ru).trim(), kind: translation.kind || 'speech' });
+  }
+  state.missingBlocks = missing;
+  state.items = items;
+  state.revision = (state.revision || 0) + 1;
+  state.done = missing.length === 0;
+  return state;
+}
+
+function ensurePageState(img, all) {
+  const source = pageSourceUrl(img);
+  if (!source) return null;
+  let state = pageStates.get(source);
+  if (!state) {
+    state = {
+      source, img, page: null, prefix: 'p' + (++pageStateSeq) + ':',
+      translations: new Map(), items: [], revision: 0, done: false,
+      missingBlocks: [], error: '', preparing: null, prepFailed: false, prepAttempts: 0,
+      displayNumber: Math.max(1, all.indexOf(img) + 1),
+      countedDone: false
+    };
+    pageStates.set(source, state);
+  }
+  if (img.isConnected) state.img = img;
+  const index = all.indexOf(img);
+  if (index >= 0) state.displayNumber = index + 1;
+  return state;
+}
+
+async function renderStateToImg(state, img) {
+  if (!state.page || !state.items.length) return { placed: 0, unplaced: [] };
+  const target = img || state.img;
+  if (!target || !target.isConnected) return { placed: 0, unplaced: state.items.slice() };
+  overlayRenderingImgs.add(target);
+  try {
+    const page = { ...state.page, img: target, source: state.source };
+    return await renderPageOverlay(page, state.items, { sfx: settings.sfx, revision: state.revision });
+  } finally {
+    overlayRenderingImgs.delete(target);
+  }
+}
+
+async function syncCachedOverlays() {
+  if (overlaySyncRunning || !pageStates.size) return;
+  overlaySyncRunning = true;
+  try {
+    for (const img of document.images) {
+      if (!(img instanceof HTMLImageElement) || !img.isConnected) continue;
+      const source = pageSourceUrl(img);
+      if (!source) continue;
+      const state = pageStates.get(source);
+      if (!state || !state.page || !state.items.length) continue;
+      if (!state.img || !state.img.isConnected || pageSourceUrl(state.img) !== state.source) state.img = img;
+      if (overlayMatches(img, state.source, state.revision) || overlayRenderingImgs.has(img)) continue;
+      try { await renderStateToImg(state, img); }
+      catch (error) { traceDiag('Оверлей: ошибка · ' + ((error && error.message) || error)); }
+    }
+    try { refreshOverlayPositions(); } catch { /* ignore */ }
+  } finally {
+    overlaySyncRunning = false;
+  }
+}
+
+function queueOverlaySync(delay = 120) {
+  if (overlaySyncTimer) return;
+  overlaySyncTimer = setTimeout(() => {
+    overlaySyncTimer = 0;
+    syncCachedOverlays().catch(() => {});
+  }, delay);
+}
+
+function orderPendingStates(states, all) {
+  if (states.length <= 1) return states.slice();
+  const current = currentMangaImage();
+  const currentSource = current ? pageSourceUrl(current) : '';
+  const byPage = [...states].sort((a, b) => {
+    const ai = a.img && a.img.isConnected ? all.indexOf(a.img) : a.displayNumber - 1;
+    const bi = b.img && b.img.isConnected ? all.indexOf(b.img) : b.displayNumber - 1;
+    return (ai - bi) || (a.displayNumber - b.displayNumber);
+  });
+  const ordered = [];
+  const used = new Set();
+  const push = state => {
+    if (state && !used.has(state)) { used.add(state); ordered.push(state); }
+  };
+  const currentIndex = currentSource ? byPage.findIndex(state => state.source === currentSource) : -1;
+  if (currentIndex < 0) {
+    byPage.forEach(push);
+    return ordered;
+  }
+  push(byPage[currentIndex]);
+  // Translate both directions around the visible page: scrolling up or down
+  // finds ready translations instead of waiting for the far end of the chapter.
+  for (let distance = 1; distance < byPage.length; distance++) {
+    if (currentIndex + distance < byPage.length) push(byPage[currentIndex + distance]);
+    if (currentIndex - distance >= 0) push(byPage[currentIndex - distance]);
+  }
+  return ordered;
+}
+
+async function runTranslationBatch(group, ctx, depth = 0) {
+  const blocks = group.flatMap(entry => entry.blocks);
+  if (!blocks.length) return { ok: true, applied: 0, missing: 0, error: '', code: '' };
+  const started = performance.now();
+  try {
+    const response = await sendMessage({
+      type: 'mt-translate-batch', mode: 'manga', seriesKey: ctx.seriesKey, seriesTitle: ctx.seriesTitle,
+      chapterUrl: location.href, chapterTitle: ctx.chapterTitle,
+      blocks: blocks.map(block => ({ id: block.localId, text: block.text })),
+      sourceLanguage: settings.sourceLanguage
+    }, 60_000);
+    if (!response || !Array.isArray(response.items)) {
+      throw Object.assign(new Error('Сервис перевода вернул пустой ответ.'), { code: 'empty-response' });
+    }
+    const byId = new Map();
+    for (const item of response.items) {
+      if (!item || typeof item.id !== 'string') continue;
+      const ru = typeof item.ru === 'string' ? item.ru.trim() : '';
+      if (!ru) continue;
+      byId.set(item.id, { ru: ru.slice(0, 4000), kind: item.kind || 'speech' });
+    }
+    let applied = 0;
+    for (const entry of group) {
+      for (const block of entry.blocks) {
+        const translation = byId.get(block.localId);
+        if (translation) { entry.state.translations.set(block.localId, translation); applied++; }
+      }
+    }
+    const route = response.route || '';
+    if (route) ctx.lastRoute = route;
+    traceDiag('Текст: ' + blocks.length + ' фрагм. → ' + applied + ' переводов за ' + Math.round(performance.now() - started) + ' мс · ' + (route || '?'));
+    if (applied > 0) { ctx.anySuccess = true; ctx.lastErrorText = ''; }
+    const missing = blocks.length - applied;
+    if (missing > 0 && depth < 1 && applied > 0) {
+      const leftEntries = group
+        .map(entry => ({ state: entry.state, blocks: entry.blocks.filter(block => !entry.state.translations.has(block.localId)) }))
+        .filter(entry => entry.blocks.length);
+      if (leftEntries.length) {
+        const retry = await runTranslationBatch(leftEntries, ctx, depth + 1);
+        return {
+          ok: retry.ok, applied: applied + retry.applied, missing: retry.missing,
+          error: retry.error, code: retry.code
+        };
+      }
+    }
+    return {
+      ok: missing === 0, applied, missing,
+      error: missing ? 'Часть реплик не переведена моделью.' : '', code: missing ? 'missing' : ''
+    };
+  } catch (error) {
+    const code = (error && error.code) || '';
+    const message = (error && error.message) || String(error);
+    traceDiag('Текст: ошибка за ' + Math.round(performance.now() - started) + ' мс · ' + message + (code ? ' [' + code + ']' : ''));
+    const splittable = code === 'truncated' || code === 'response-format' || code === 'empty-response' || /слишком больш/i.test(message);
+    if (splittable && depth < 2) {
+      if (group.length > 1) {
+        const middle = Math.ceil(group.length / 2);
+        const first = await runTranslationBatch(group.slice(0, middle), ctx, depth + 1);
+        if (ctx.job.aborted) return first;
+        const second = await runTranslationBatch(group.slice(middle), ctx, depth + 1);
+        return {
+          ok: first.ok && second.ok, applied: first.applied + second.applied,
+          missing: first.missing + second.missing, error: second.error || first.error,
+          code: second.code || first.code
+        };
+      }
+      if (blocks.length > 1) {
+        const entry = group[0];
+        const half = Math.ceil(blocks.length / 2);
+        const first = await runTranslationBatch([{ state: entry.state, blocks: blocks.slice(0, half) }], ctx, depth + 1);
+        if (ctx.job.aborted) return first;
+        const second = await runTranslationBatch([{ state: entry.state, blocks: blocks.slice(half) }], ctx, depth + 1);
+        return {
+          ok: first.ok && second.ok, applied: first.applied + second.applied,
+          missing: first.missing + second.missing, error: second.error || first.error,
+          code: second.code || first.code
+        };
+      }
+    }
+    if (!ctx.logSent) {
+      ctx.logSent = true;
+      try { ctx.logUrl = await uploadLog('translate-error'); }
+      catch (logError) { traceDiag('Отправка лога: ошибка · ' + ((logError && logError.message) || logError)); }
+    }
+    if (!ctx.lastNotifiedAt || Date.now() - ctx.lastNotifiedAt > 10_000) {
+      ctx.lastNotifiedAt = Date.now();
+      notify(message + (ctx.auto ? ' Повторю автоматически.' : ' Повторю автоматически, как только сервис освободится.'), 7000);
+    }
+    ctx.lastErrorText = message;
+    ctx.lastErrorCode = code;
+    return { ok: false, applied: 0, missing: blocks.length, error: message, code };
+  }
+}
+
+async function finalizeStateOverlay(state, counters) {
+  if (!state.page) return;
+  if (state.page.blocks.length === 0) {
+    updateStateResult(state);
+    if (!state.countedDone) {
+      state.countedDone = true;
+      counters.done++;
+    }
+    traceDiag('Стр. ' + state.displayNumber + ': размещено 0 из 0 · в меню 0');
+    return;
+  }
+  updateStateResult(state);
+  if (!state.items.length) {
+    if (state.done) {
+      // Page had only SFX blocks and SFX translation is disabled: nothing to draw.
+      state.error = '';
+      if (!state.countedDone) {
+        state.countedDone = true;
+        counters.done++;
+      }
+      traceDiag('Стр. ' + state.displayNumber + ': размещено 0 из 0 · в меню 0');
+      return;
+    }
+    state.done = false;
+    if (!state.error) state.error = 'missing-translation';
+    traceDiag('Стр. ' + state.displayNumber + ': нет перевода · в меню 0');
+    return;
+  }
+  let rendered;
+  try { rendered = await renderStateToImg(state, state.img); }
+  catch (error) {
+    traceDiag('Вёрстка: ошибка · ' + ((error && error.message) || error));
+    rendered = { placed: 0, unplaced: state.items.slice() };
+  }
+  for (const item of rendered.unplaced || []) addUnplaced(item, state.displayNumber);
+  const layoutFailed = rendered.placed === 0;
+  traceDiag('Стр. ' + state.displayNumber + ': размещено ' + rendered.placed + ' из ' + state.items.length +
+    ' · в меню ' + (rendered.unplaced || []).length +
+    (state.missingBlocks.length ? ' · нет перевода: ' + state.missingBlocks.length : '') +
+    (layoutFailed ? ' · ОШИБКА ВЁРСТКИ' : ''));
+  if (layoutFailed) {
+    state.done = false;
+    state.error = 'layout';
+    notify('Страница ' + state.displayNumber + ': не удалось разместить перевод. Нажмите кнопку ещё раз, чтобы повторить.', 4200);
+    return;
+  }
+  if (!state.done) {
+    state.error = 'missing-translation';
+    return;
+  }
+  state.error = '';
+  if (!state.countedDone) {
+    state.countedDone = true;
+    counters.done++;
+  }
+}
+
+function scheduleAutoRetry(remainingCount, ctx) {
+  if (!remainingCount) {
+    autoRetryAfter = 0;
+    autoRetryStep = 0;
+    return 0;
+  }
+  const fatal = /API-ключ|не добавлено ни одного|ключ отклонён|требуется баланс|модель не найдена|нет доступа к модели/i.test(ctx.lastErrorText || '');
+  if (fatal) {
+    autoRetryAfter = 0;
+    return 0;
+  }
+  const delays = [15, 30, 60, 120];
+  const seconds = delays[Math.min(autoRetryStep, delays.length - 1)];
+  autoRetryStep = Math.min(autoRetryStep + 1, delays.length - 1);
+  autoRetryAfter = Date.now() + seconds * 1000;
+  return seconds;
+}
+
 async function translateManga(job, options = {}) {
   const auto = Boolean(options.auto);
-  // Drop detached page nodes in all modes (important for paginated readers that
-  // replace the single <img> on every page turn).
-  for (const [img, record] of [...processed]) {
-    if (!img.isConnected) processed.delete(img);
-    else if (!auto && !options.single && record && record.error) processed.delete(img);
-  }
   const all = comicImages(true);
   if (!all.length) {
     if (auto) return;
     throw new Error('На этой странице не найдены изображения манги.');
   }
-  let candidates;
+  let candidateImgs;
   if (options.single) {
     const current = currentMangaImage();
     if (!current) throw new Error('На экране нет страницы манги.');
-    candidates = [current];
+    candidateImgs = [current];
   } else {
-    const current = currentMangaImage();
-    if (auto || !current) {
-      candidates = all.filter(img => {
-        if (!img.isConnected) return false;
-        const src = pageSourceUrl(img);
-        if (!src) return false;
-        if (!img.naturalWidth && !hasDeferredImage(img)) return false;
-        return processed.get(img)?.src !== src;
-      });
-    } else {
-      const start = Math.max(0, all.indexOf(current));
-      candidates = [...all.slice(start), ...all.slice(0, start)];
-    }
+    candidateImgs = all.filter(img => {
+      if (!img.isConnected) return false;
+      const source = pageSourceUrl(img);
+      if (!source) return false;
+      return Boolean(img.naturalWidth || hasDeferredImage(img));
+    });
   }
-  const pending = candidates.filter(img => {
-    if (!img.isConnected) return false;
-    const src = pageSourceUrl(img);
-    if (!src) return false;
-    if (!img.naturalWidth && !hasDeferredImage(img)) return false;
-    return processed.get(img)?.src !== src;
-  });
-  if (!pending.length) {
+  const states = [];
+  const seenStates = new Set();
+  for (const img of candidateImgs) {
+    const state = ensurePageState(img, all);
+    if (!state || seenStates.has(state)) continue;
+    seenStates.add(state);
+    if (state.done) continue;
+    states.push(state);
+  }
+  if (!states.length) {
+    queueOverlaySync(0);
     if (auto) return;
-    const unloaded = all.some(img => img.isConnected && !img.naturalWidth);
-    if (unloaded) {
-      // Never report success for pages that are not loaded yet: start
-      // auto-follow so they are translated as soon as the images appear.
-      notify('Страницы ещё загружаются. Переведу их автоматически, как только изображения появятся.', 5000);
-      if (!options.single && !autoFollow) startFollowing();
-      return;
-    }
-    notify('Все страницы главы переведены.', 4500);
+    notify(options.single ? 'Текущая страница уже переведена.' : 'Все страницы главы переведены.', 4500);
     if (!options.single && !autoFollow) startFollowing();
     return;
   }
-  const total = pending.length;
+  const ordered = orderPendingStates(states, all);
+  const total = ordered.length;
   const jobStarted = performance.now();
-  traceDiag('Старт перевода: загружено страниц ' + total + ' из ' + all.length + (auto ? ' (авто)' : ''));
-  let done = 0, failed = 0, jobLogSent = false, lastErrorText = '';
-  // If the first frames take longer than 25 s, upload the diagnostic journal
-  // automatically so the maintainer can see the actual stage/timings without
-  // the user having to find and copy a link.
+  traceDiag('Старт перевода: не переведено страниц ' + total + ' из ' + all.length + (auto ? ' (авто)' : ''));
+  const counters = { done: 0 };
   job.watchdog = setTimeout(() => {
-    if (job.aborted || done > 0) return;
+    if (job.aborted || counters.done > 0) return;
     uploadLog('no-frames-25s').catch(() => {});
   }, 25_000);
   const seriesKey = seriesKeyFor({ domain: DOMAIN, pathname: location.pathname, title: document.title, mode: 'manga' });
   const seriesTitle = comicSeriesTitle(document.title) || document.title || DOMAIN;
   const chapterTitle = String(document.title || '').trim().slice(0, 180);
-  // The series profile is requested after the translation job finishes (see
-  // startTranslation finally) and built while idle, so its model call never
-  // competes with the first chapter's translation quota.
-  // Start with one page so the very first frame appears in seconds, then grow
-  // quickly to big batches (1 → 4 → 12 → 28 → 48 pages): fewer model
-  // round-trips, more chapter context per request and fewer repeated system
-  // prompts (the background worker caps one call at 80 blocks / 5000 chars and
-  // retries omitted blocks once).
-  const BATCH_PLAN = [1, 4, 12, 28, 48];
-  const batchSizeAt = index => index < BATCH_PLAN.length ? BATCH_PLAN[index] : 48;
-  let firstLogSent = false;
+  const ctx = {
+    job, auto, seriesKey, seriesTitle, chapterTitle,
+    logSent: false, lastErrorText: '', lastErrorCode: '', lastRoute: '', anySuccess: false,
+    lastNotifiedAt: 0
+  };
+
+  // Download, OCR and detect all chapter pages in the background, not only the
+  // pages the reader has loaded near the viewport.
   const PREP_CONCURRENCY = 3;
-  const PREP_LOOKAHEAD = 18;
-  // Page preparation (image download, OCR, bubble detection) runs in a small
-  // background pool: the next pages are already ready while the model translates
-  // the current batch, so OCR no longer adds waiting time between batches.
-  const prepResults = new Array(pending.length);
-  const prepWaiters = new Array(pending.length);
-  let prepStarted = 0, prepRunning = 0;
-  const prepQueue = [];
-  function recordPrep(index, outcome) {
-    prepResults[index] = outcome;
-    const waiters = prepWaiters[index];
-    if (waiters) {
-      prepWaiters[index] = null;
-      for (const resolve of waiters) resolve(outcome);
-    }
+  const prepQueue = ordered.filter(state => !state.page);
+  for (const state of prepQueue) {
+    state.prepFailed = false;
+    state.error = '';
+    state.prepSettled = false;
+    state.prepPromise = new Promise(resolve => { state.prepResolve = resolve; });
+  }
+  let prepRunning = 0;
+  function settlePrep(state) {
+    if (state.prepSettled) return;
+    state.prepSettled = true;
+    const resolve = state.prepResolve;
+    state.prepResolve = null;
+    if (resolve) resolve();
   }
   function pumpPrep() {
-    while (prepRunning < PREP_CONCURRENCY && prepQueue.length) {
-      const index = prepQueue.shift();
-      const img = pending[index];
+    while (prepRunning < PREP_CONCURRENCY && prepQueue.length && !job.aborted) {
+      const state = prepQueue.shift();
+      if (state.page) { settlePrep(state); continue; }
+      if (state.preparing) continue;
+      const img = state.img && state.img.isConnected ? state.img : null;
+      if (!img) {
+        state.prepFailed = true;
+        state.error = 'Страница исчезла со страницы.';
+        settlePrep(state);
+        continue;
+      }
       prepRunning++;
-      (async () => {
-        const src = pageSourceUrl(img);
+      state.preparing = (async () => {
         try {
-          if (job.aborted || !img.isConnected || (!img.naturalWidth && !hasDeferredImage(img)) || processed.get(img)?.src === src) {
-            recordPrep(index, { skip: true });
-            return;
+          if (job.aborted) return;
+          if (!img.isConnected || (!img.naturalWidth && !hasDeferredImage(img))) {
+            throw new Error('Страница ещё не загрузилась.');
           }
-          const page = await prepareMangaPage(img, index);
-          page.blockPrefix = index + ':';
-          page.displayNumber = index + 1;
-          recordPrep(index, { page });
+          const page = await prepareMangaPage(img, Math.max(0, state.displayNumber - 1));
+          page.displayNumber = state.displayNumber;
+          page.blockPrefix = state.prefix;
+          page.blocks.forEach((block, bi) => { block.localId = state.prefix + bi; });
+          state.page = page;
+          state.prepFailed = false;
+          state.error = '';
+          updateStateResult(state);
         } catch (error) {
-          failed++;
-          processed.set(img, { src, at: Date.now(), error: (error && error.message) || String(error) });
-          traceDiag('Стр. ' + (index + 1) + ': ошибка подготовки · ' + ((error && error.message) || error));
-          notify('Страница ' + (index + 1) + ' пропущена: ' + ((error && error.message) || 'ошибка'), 3500);
-          recordPrep(index, { error: true, img, src });
+          state.prepFailed = true;
+          state.prepAttempts++;
+          state.error = (error && error.message) || String(error);
+          traceDiag('Стр. ' + state.displayNumber + ': ошибка подготовки · ' + state.error);
+          notify('Страница ' + state.displayNumber + ' пропущена: ' + state.error, 3500);
         } finally {
+          state.preparing = null;
           prepRunning--;
+          settlePrep(state);
           pumpPrep();
         }
-      })();
+      })().catch(() => {});
     }
   }
-  function schedulePrepUpTo(limit) {
-    const end = Math.min(pending.length, limit);
-    while (prepStarted < end) prepQueue.push(prepStarted++);
-    pumpPrep();
+  pumpPrep();
+  async function waitPrep(state) {
+    while (!state.page && !state.prepFailed && !job.aborted) {
+      if (state.prepPromise && !state.prepSettled) {
+        // Queued pages that are not even started yet must still be awaited;
+        // returning early skipped them for the whole translation pass.
+        await Promise.race([state.prepPromise, new Promise(resolve => setTimeout(resolve, 200))]);
+      } else if (!state.prepPromise && !state.preparing) {
+        await new Promise(resolve => setTimeout(resolve, 30));
+      } else {
+        break;
+      }
+    }
+    return state.page ? state : null;
   }
-  function waitForPrep(index) {
-    if (prepResults[index] !== undefined) return Promise.resolve(prepResults[index]);
-    return new Promise(resolve => {
-      (prepWaiters[index] || (prepWaiters[index] = [])).push(resolve);
-    });
+
+  const PAGE_BATCH_MAX_BLOCKS = 24;
+  const PAGE_BATCH_MAX_CHARS = 1400;
+  async function processStateList(list, firstPageAlone) {
+    let cursor = 0;
+    let firstGroup = firstPageAlone;
+    while (cursor < list.length && !job.aborted && !ctx.stopFurther) {
+      const group = [];
+      let blockCount = 0;
+      let charCount = 0;
+      while (cursor < list.length && !job.aborted) {
+        const state = list[cursor];
+        const ready = await waitPrep(state);
+        if (!ready) {
+          cursor++;
+          continue;
+        }
+        if (state.done) {
+          if (!state.countedDone) {
+            state.countedDone = true;
+            counters.done++;
+            if (state.page.blocks.length === 0) traceDiag('Стр. ' + state.displayNumber + ': размещено 0 из 0 · в меню 0');
+          }
+          cursor++;
+          continue;
+        }
+        const needed = state.page.blocks.filter(block => !state.translations.has(block.localId));
+        if (!needed.length) {
+          await finalizeStateOverlay(state, counters);
+          cursor++;
+          continue;
+        }
+        const needChars = needed.reduce((sum, block) => sum + String(block.text || '').length, 0);
+        if (group.length && (blockCount + needed.length > PAGE_BATCH_MAX_BLOCKS || charCount + needChars > PAGE_BATCH_MAX_CHARS)) break;
+        group.push({ state, blocks: needed });
+        blockCount += needed.length;
+        charCount += needChars;
+        cursor++;
+        if (firstGroup) break;
+      }
+      firstGroup = false;
+      if (!group.length) continue;
+      notify('Перевод главы · ' + counters.done + ' из ' + total + ' · перевожу текст (' + blockCount + ' фрагм.)…', 0);
+      const result = await runTranslationBatch(group, ctx, 0);
+      const affected = [...new Set(group.map(entry => entry.state))];
+      for (const state of affected) {
+        if (job.aborted) break;
+        await finalizeStateOverlay(state, counters);
+        if (!state.done && result.error && !ctx.lastErrorText) ctx.lastErrorText = result.error;
+      }
+      queueOverlaySync(0);
+      notify('Перевод главы · ' + counters.done + ' из ' + total + (ctx.lastRoute ? ' · ' + ctx.lastRoute : ''), 0);
+      if (!result.ok && result.applied === 0 && result.code !== 'missing') {
+        // Every provider failed for this request; do not spend the same 36 s
+        // timeout on each remaining batch. The auto-retry timer will resume
+        // the chapter after the provider cooldown.
+        ctx.stopFurther = true;
+      }
+    }
   }
-  const groups = [];
-  for (let c = 0, bi = 0; c < pending.length; bi++) {
-    const end = Math.min(pending.length, c + batchSizeAt(bi));
-    groups.push([c, end]);
-    c = end;
-  }
-  schedulePrepUpTo(PREP_LOOKAHEAD);
-  for (const [cursor, groupEnd] of groups) {
-    if (job.aborted) break;
-    schedulePrepUpTo(groupEnd);
-    notify('Перевод главы · ' + done + ' из ' + total + ' · читаю страницы…', 0);
-    const prepared = [];
-    for (let index = cursor; index < groupEnd && !job.aborted; index++) {
-      const outcome = await waitForPrep(index);
-      if (outcome && outcome.page) prepared.push(outcome.page);
-    }
-    // Keep preparing ahead while the model is busy with this batch.
-    schedulePrepUpTo(groupEnd + PREP_LOOKAHEAD);
-    if (!prepared.length) continue;
-    const blocks = [];
-    for (const page of prepared) {
-      page.blocks.forEach((block, bi) => {
-        block.localId = page.blockPrefix + bi;
-        blocks.push({ id: block.localId, text: block.text });
-      });
-    }
-    const translations = new Map();
-    let route = '';
-    if (blocks.length) {
-      notify('Перевод главы · ' + done + ' из ' + total + ' · перевожу текст (' + blocks.length + ' фрагм.)…', 0);
-      const started = performance.now();
-      try {
-        const response = await sendMessage({
-          type: 'mt-translate-batch', mode: 'manga', seriesKey, seriesTitle,
-          chapterUrl: location.href, chapterTitle, blocks, sourceLanguage: settings.sourceLanguage
-        }, 60_000);
-        if (!response || !Array.isArray(response.items)) {
-          throw Object.assign(new Error('Сервис перевода вернул пустой ответ.'), { code: 'empty-response' });
-        }
-        for (const item of response.items) translations.set(item.id, item);
-        route = response.route || '';
-        traceDiag('Текст: ' + blocks.length + ' фрагм. → ' + response.items.length + ' переводов за ' + Math.round(performance.now() - started) + ' мс · ' + (route || '?'));
-      } catch (error) {
-        lastErrorText = (error && error.message) || '';
-        for (const page of prepared) {
-          failed++;
-          processed.set(page.img, { src: page.source, at: Date.now(), error: 'translate' });
-        }
-        traceDiag('Текст: ошибка за ' + Math.round(performance.now() - started) + ' мс · ' + ((error && error.message) || error));
-        let logUrl = '';
-        if (!jobLogSent) {
-          jobLogSent = true;
-          try { logUrl = await uploadLog('translate-error'); } catch (logError) { traceDiag('Отправка лога: ошибка · ' + ((logError && logError.message) || logError)); }
-        }
-        notify(((error && error.message) || 'Ошибка перевода') + ' Страницы можно повторить нажатием кнопки.' + (logUrl ? ' Лог: ' + logUrl : ''), 8000);
-        if (auto) stopFollowing();
-        continue;
-      }
-    }
-    for (const page of prepared) {
-      if (job.aborted) break;
-      const items = [];
-      const missingBlocks = [];
-      for (const block of page.blocks) {
-        const t = translations.get(block.localId);
-        if (!t || !t.ru || !String(t.ru).trim()) { missingBlocks.push(block); continue; }
-        if (t.kind === 'sfx' && !settings.sfx) continue;
-        items.push({ ...block, ru: String(t.ru).trim(), kind: t.kind || 'speech' });
-      }
-      let result = { placed: 0, unplaced: [] };
-      if (items.length) {
-        try { result = await renderPageOverlay(page, items, { sfx: settings.sfx }); }
-        catch (error) {
-          traceDiag('Вёрстка: ошибка · ' + (error.message || error));
-          result = { placed: 0, unplaced: items };
-        }
-      }
-      for (const item of result.unplaced || []) addUnplaced(item, page.displayNumber);
-      const layoutFailed = items.length > 0 && result.placed === 0;
-      const translationMissing = missingBlocks.length > 0;
-      traceDiag('Стр. ' + page.displayNumber + ': размещено ' + result.placed + ' из ' + items.length + ' · в меню ' + (result.unplaced || []).length +
-        (translationMissing ? ' · нет перевода: ' + missingBlocks.length : '') + (layoutFailed ? ' · ОШИБКА ВЁРСТКИ' : ''));
-      if (layoutFailed || translationMissing) {
-        failed++;
-        processed.set(page.img, {
-          src: page.source, at: Date.now(), placed: result.placed, unplaced: (result.unplaced || []).length,
-          total: items.length + missingBlocks.length, error: layoutFailed ? 'layout' : 'missing-translation'
-        });
-        if (layoutFailed) {
-          notify('Страница ' + page.displayNumber + ': не удалось разместить перевод. Нажмите кнопку ещё раз, чтобы повторить.', 4200);
-        } else if (!items.length) {
-          notify('Страница ' + page.displayNumber + ': перевод не получен. Нажмите кнопку ещё раз, чтобы повторить.', 4200);
-        }
-        continue;
-      }
-      processed.set(page.img, {
-        src: page.source, at: Date.now(), placed: result.placed,
-        unplaced: (result.unplaced || []).length, total: items.length
-      });
-      done++;
-    }
-    if (!firstLogSent && done > 0) {
-      firstLogSent = true;
-      // Fire-and-forget: the first rendered batch journal (OCR/patch/prep and
-      // model timings) lands in the diagnostic channel without user action.
-      uploadLog('first-batch-done').catch(() => {});
-    }
-    notify('Перевод главы · ' + done + ' из ' + total + (route ? ' · ' + route : ''), 0);
+
+  await processStateList(ordered, true);
+  if (!job.aborted && !ctx.stopFurther) {
+    // Retry partially translated pages once inside this job; pages whose whole
+    // request failed are retried by the automatic follow/retry timer after a
+    // backoff so a rate-limited provider is not hammered.
+    const partial = ordered.filter(state => !state.done && state.page && state.page.blocks.length > 0 && state.translations.size > 0);
+    if (partial.length) await processStateList(partial, false);
   }
   if (job.aborted) return;
-  if (!done && !failed) {
-    const unloaded = all.some(img => img.isConnected && !img.naturalWidth);
-    throw new Error(unloaded
-      ? 'Страницы ещё не загрузились. Подождите немного и нажмите кнопку ещё раз.'
-      : 'Не удалось подготовить страницы к переводу. Нажмите кнопку ещё раз.');
-  }
-  if (!done && failed) {
-    let logUrl = '';
-    try { logUrl = await uploadLog('prepare-failed'); }
-    catch (error) { traceDiag('Отправка лога: ошибка · ' + ((error && error.message) || error)); }
-    throw new Error((lastErrorText ? lastErrorText + ' ' : 'Не удалось перевести страницы. ') + 'Проверьте настройки и нажмите кнопку ещё раз.' + (logUrl ? ' Лог отправлен: ' + logUrl : ''));
+  await syncCachedOverlays().catch(() => {});
+  const remaining = ordered.filter(state => !state.done);
+  const failed = remaining.length;
+  if (!counters.done && failed) {
+    let logUrl = ctx.logUrl || '';
+    if (!ctx.logSent) {
+      try { logUrl = await uploadLog('prepare-failed'); }
+      catch (error) { traceDiag('Отправка лога: ошибка · ' + ((error && error.message) || error)); }
+    }
+    const retrySeconds = options.single ? 0 : scheduleAutoRetry(failed, ctx);
+    if (!options.single && retrySeconds > 0 && !autoFollow) startFollowing();
+    const suffix = options.single
+      ? 'Нажмите кнопку ещё раз, чтобы повторить.'
+      : (retrySeconds > 0 ? 'Повторю автоматически через ' + retrySeconds + ' с.' : 'Проверьте настройки и нажмите кнопку ещё раз.');
+    throw new Error((ctx.lastErrorText ? ctx.lastErrorText + ' ' : 'Не удалось перевести страницы. ') +
+      suffix + (logUrl ? ' Лог отправлен: ' + logUrl : ''));
   }
   const unplacedCount = unplacedItems.length;
   const jobSeconds = ((performance.now() - jobStarted) / 1000).toFixed(1);
-  traceDiag('Перевод главы завершён: ' + done + ' стр. за ' + jobSeconds + ' с' + (unplacedCount ? ', реплик в меню: ' + unplacedCount : ''));
-  if (auto) {
-    if (done || failed) notify('Перевод главы · ' + done + ' из ' + total + (failed ? ' · ошибок: ' + failed : '') + (unplacedCount ? ' · реплик в меню: ' + unplacedCount : ''), 3500);
-  } else {
-    if (failed) {
-      notify('Готово: ' + done + ' из ' + total + ' страниц · не удалось: ' + failed + '. Нажмите кнопку ещё раз, чтобы повторить проблемные страницы.', 8000);
-    } else {
-      notify('Готово: ' + done + ' из ' + total + ' страниц за ' + jobSeconds + ' с' + (unplacedCount ? ' · реплик в меню: ' + unplacedCount : '') + '. Листайте дальше — новые страницы переведу сам.', 7000);
-    }
-    if (!options.single) startFollowing();
+  if (!failed) {
+    autoRetryAfter = 0;
+    autoRetryStep = 0;
   }
+  traceDiag('Перевод главы завершён: ' + counters.done + ' стр. за ' + jobSeconds + ' с' +
+    (failed ? ', осталось страниц: ' + failed : '') + (unplacedCount ? ', реплик в меню: ' + unplacedCount : ''));
+  if (failed) {
+    const retrySeconds = options.single ? 0 : scheduleAutoRetry(failed, ctx);
+    if (retrySeconds > 0) {
+      notify('Готово: ' + counters.done + ' из ' + total + ' страниц. Осталось ' + failed + ' — повторю автоматически через ' + retrySeconds + ' с.', 8000);
+    } else if (options.single) {
+      notify('Не удалось перевести часть страницы. Нажмите кнопку ещё раз, чтобы повторить.', 8000);
+    } else {
+      notify('Готово: ' + counters.done + ' из ' + total + ' страниц. Не удалось перевести ' + failed + ': проверьте ключи API.', 8000);
+    }
+    if (!options.single && !autoFollow) startFollowing();
+  } else if (auto) {
+    if (counters.done || failed) notify('Перевод главы · ' + counters.done + ' из ' + total + (failed ? ' · ошибок: ' + failed : '') + (unplacedCount ? ' · реплик в меню: ' + unplacedCount : ''), 3500);
+  } else {
+    notify('Готово: ' + counters.done + ' из ' + total + ' страниц за ' + jobSeconds + ' с' + (unplacedCount ? ' · реплик в меню: ' + unplacedCount : '') + '. Листайте дальше — новые страницы переведу сам.', 7000);
+  }
+  if (!auto && !options.single && !autoFollow) startFollowing();
+  else if (auto && !autoFollow) startFollowing();
 }
 
 // ---------------------------------------------------------------------------
@@ -1042,18 +1302,40 @@ function stopFollowing() {
   try { sessionStorage.removeItem(AUTO_CHAPTER_KEY); } catch { /* ignore */ }
 }
 
+function hasIncompleteCachedStates() {
+  if (!pageStates.size) return false;
+  const liveSources = new Set();
+  for (const img of document.images) {
+    if (!img.isConnected) continue;
+    const source = pageSourceUrl(img);
+    if (source) liveSources.add(source);
+  }
+  for (const state of pageStates.values()) {
+    if (!state.done && liveSources.has(state.source)) return true;
+  }
+  return false;
+}
+
 function followTick() {
   if (!autoFollow) return;
   if (chapterIdentity(location.href) !== lastChapterHref) { stopFollowing(); return; }
+  if (pageStates.size) queueOverlaySync(0);
   if (busy || followStarting || !menu || !menu.hidden) return;
   if (pageMode !== 'manga') {
     pageMode = detectPageMode();
     if (pageMode !== 'manga') return;
   }
-  const freshlyLoaded = comicImages(false).some(img =>
-    img.isConnected && img.naturalWidth > 0 && processed.get(img)?.src !== pageSourceUrl(img));
-  if (!freshlyLoaded) return;
+  const freshlyLoaded = comicImages(false).some(img => {
+    if (!img.isConnected || !img.naturalWidth) return false;
+    const source = pageSourceUrl(img);
+    if (!source) return false;
+    const state = pageStates.get(source);
+    return !state;
+  });
+  const retryReady = Boolean(autoRetryAfter && Date.now() >= autoRetryAfter && hasIncompleteCachedStates());
+  if (!freshlyLoaded && !retryReady) return;
   followStarting = true;
+  if (retryReady) autoRetryAfter = 0;
   startTranslation({ auto: true })
     .catch(error => traceDiag('Авто-перевод: ' + ((error && error.message) || error)))
     .finally(() => { followStarting = false; });
@@ -1192,10 +1474,12 @@ function showOriginal() {
   stopFollowing();
   if (currentAbort) currentAbort.aborted = true;
   clearAllOverlays();
+  pageStates.clear();
+  autoRetryAfter = 0;
+  autoRetryStep = 0;
   restoreNovel();
   restoreSiteText();
   clearSiteAuto();
-  processed = new Map();
   unplacedItems = [];
   closeMenu();
   notify('Показан оригинал.', 2500);
@@ -1230,6 +1514,7 @@ async function startTranslation(options = {}) {
     else if (pageMode === 'manga') await translateManga(job, options);
     else await translateNovel(job);
   } catch (error) {
+    job.failed = true;
     // Do not hammer the model with the same failed site chunk every 80 ms;
     // wait before the next automatic attempt (manual retry stays immediate).
     if (useSite) siteAutoCooldownUntil = Date.now() + 15_000;
@@ -1241,10 +1526,11 @@ async function startTranslation(options = {}) {
     currentAbort = null;
     if (job.aborted) notify('Перевод остановлен. Готовые страницы остались на месте.', 4000);
     if (useSite) setTimeout(scheduleAutoSiteCheck, 80);
-    else if (!job.aborted && (pageMode === 'manga' || pageMode === 'novel')) {
+    else if (!job.aborted && !job.failed && (pageMode === 'manga' || pageMode === 'novel') && autoRetryAfter <= Date.now()) {
       // Build the persistent series profile only after the translation job
       // finished; it is queued in the background and runs while the reader is
-      // idle, so its model call never competes with the first pages.
+      // idle, so its model call never competes with the first pages or with an
+      // automatic retry of rate-limited pages.
       setTimeout(() => requestSeriesProfile(), 300);
     }
   }
@@ -1262,7 +1548,7 @@ function stopTranslation() {
 // Detection refresh
 
 function refreshMode() {
-  for (const img of processed.keys()) if (!img.isConnected) processed.delete(img);
+  if (pageStates.size) queueOverlaySync(120);
   pageMode = detectPageMode();
   const russian = isRussianPage();
   const siteAuto = siteAutoForOrigin();
@@ -1451,6 +1737,14 @@ async function initContent() {
   setInterval(() => {
     if (location.href !== lastSeenHref) { lastSeenHref = location.href; scheduleDetect(); }
   }, 500);
+  // Safety net for lazy readers that rebuild/replace page nodes: keep cached
+  // translations mounted on the current DOM without re-running OCR or models.
+  setInterval(() => {
+    if (pageStates.size) queueOverlaySync(0);
+  }, 1200);
+  addEventListener('scroll', () => {
+    if (pageStates.size) queueOverlaySync(250);
+  }, { passive: true });
   const target = document.body || document.documentElement;
   const VISIBILITY_ATTRS = new Set(['class', 'style', 'hidden', 'aria-hidden', 'aria-selected', 'aria-expanded', 'aria-current', 'open', 'data-state', 'data-active', 'data-selected']);
   const TEXT_ATTRS = new Set(['placeholder', 'title', 'aria-label', 'value']);

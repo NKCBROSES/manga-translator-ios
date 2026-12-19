@@ -139,8 +139,13 @@ export function attachErasePatches(sourceEl, W, H, blocks) {
       } else {
         // Candidate text boxes (runs + full OCR lines), then keep only pixels
         // that really contrast with the background predicted from outside them.
+        // Do not expand the OCR line box here: at low patch resolution even
+        // 2-3 patch pixels reach the balloon outline/dark artwork beside the
+        // text, and those boundary pixels got masked as if they were glyphs
+        // (dark smudges on white balloons). Anti-aliased glyph edges are covered
+        // by the weak-pixel growth and one-pixel safety pass below.
         const candidate = new Uint8Array(n);
-        fillRects(candidate, 3);
+        fillRects(candidate, 0);
         const pred = directionalBlend(orig, candidate, pw, ph, scratch);
         const diffs = new Float32Array(n);
         let maxDiff = 0;
@@ -267,9 +272,10 @@ export function attachErasePatches(sourceEl, W, H, blocks) {
             out[p] = Math.round(ink[0]); out[p + 1] = Math.round(ink[1]); out[p + 2] = Math.round(ink[2]);
           }
           out[p + 3] = 255;
-        } else if (ring[i]) {
-          out[p] = orig[p]; out[p + 1] = orig[p + 1]; out[p + 2] = orig[p + 2]; out[p + 3] = 255;
         }
+        // Ring pixels stay transparent: the untouched original image already
+        // shows through there. Drawing them opaque duplicated high-contrast
+        // edges (dark artwork next to a white balloon) as smudges after scaling.
       }
       octx.putImageData(outImage, 0, 0);
       const url = outCanvas.toDataURL('image/png');

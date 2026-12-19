@@ -7,9 +7,9 @@ export const REMOTE_CONFIG_TTL_MS = 5 * 60 * 1000;
 
 export const DEFAULT_REMOTE_CONFIG = {
   schema: 1,
-  chunk: { maxChars: 5000, maxBlocks: 80 },
+  chunk: { maxChars: 2200, maxBlocks: 32 },
   prompt: { extraRules: '' },
-  memory: { promptChars: 7000, recentChaptersInPrompt: 14 },
+  memory: { promptChars: 3000, recentChaptersInPrompt: 6 },
   render: { minCssPx: 12, sansFont: 'Trebuchet MS', titleFont: 'Arial' },
   sites: { readerSelectors: {}, extraMangaDomains: [], extraNovelDomains: [] },
   providers: {},

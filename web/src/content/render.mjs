@@ -8,9 +8,10 @@
 import { pointInPolygon } from './bubbles.mjs';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
+const XLINK_NS = 'http://www.w3.org/1999/xlink';
 let overlayClipCounter = 0;
 const overlayParents = new WeakMap();
-const overlayRecords = new Map(); // img -> { source, layer, cleanup, position }
+const overlayRecords = new Map(); // img -> { source, revision, layer, parent, cleanup, position }
 
 function normalizePageUrl(raw) {
   if (typeof raw !== 'string' || !raw.trim()) return '';
@@ -179,7 +180,29 @@ function clearAllOverlays() {
   for (const img of [...overlayRecords.keys()]) removeOverlay(img);
 }
 
-function mountOverlay(img, layer, source) {
+/** True when this exact image node still has a live overlay for the page/revision. */
+export function overlayMatches(img, source, revision) {
+  const record = overlayRecords.get(img);
+  if (!record || !record.layer.isConnected) return false;
+  if (record.revision !== revision) return false;
+  if (normalizePageUrl(record.source) !== normalizePageUrl(source)) return false;
+  try { if (record.parent !== overlayParentFor(img)) return false; } catch { return false; }
+  return true;
+}
+
+/** Reveal/reposition overlays that were mounted while their lazy image was hidden. */
+export function refreshOverlayPositions() {
+  for (const record of overlayRecords.values()) {
+    if (!record.layer.isConnected) continue;
+    // Visible overlays already follow their parent; ResizeObserver and image
+    // load events handle resizes. Only hidden ones need a visibility recheck,
+    // so scrolling does not force layout reads for every page in the chapter.
+    if (record.layer.style.display !== 'none') continue;
+    try { record.position(); } catch { /* image/parent gone */ }
+  }
+}
+
+function mountOverlay(img, layer, source, revision = 0) {
   const parent = overlayParentFor(img);
   if (!parent) return null;
   let state = overlayParents.get(parent);
@@ -190,7 +213,16 @@ function mountOverlay(img, layer, source) {
     overlayParents.set(parent, state);
   }
   state.count++;
+  // If a lazy reader cloned its page node together with an old overlay, drop
+  // the stale copy; this image node is getting its own fresh overlay now.
+  try {
+    for (const sibling of [...parent.children]) {
+      if (sibling !== layer && sibling.tagName && sibling.tagName.toLowerCase() === 'svg' &&
+          sibling.getAttribute('data-mt-overlay') === '1') sibling.remove();
+    }
+  } catch { /* ignore */ }
   parent.append(layer);
+  layer.setAttribute('data-mt-overlay', '1');
   layer.style.cssText = 'position:absolute;pointer-events:none;z-index:1;margin:0;padding:0;border:0;max-width:none;max-height:none;display:block;';
   let frame = 0;
   const normalizedSource = normalizePageUrl(source);
@@ -233,7 +265,7 @@ function mountOverlay(img, layer, source) {
   observer.observe(parent);
   position();
   const record = {
-    source, layer, position,
+    source, revision, layer, parent, position,
     cleanup() {
       window.removeEventListener('resize', refresh);
       parent.removeEventListener('load', refresh, true);
@@ -265,7 +297,7 @@ export async function renderPageOverlay(page, items, options = {}) {
   const unitsX = 1000;
   const unitsY = Math.max(1, Math.round(1000 * page.height / page.width));
   const layer = svgEl('svg', {
-    xmlns: SVG_NS, viewBox: '0 0 ' + unitsX + ' ' + unitsY, width: unitsX, height: unitsY,
+    xmlns: SVG_NS, 'xmlns:xlink': XLINK_NS, viewBox: '0 0 ' + unitsX + ' ' + unitsY, width: unitsX, height: unitsY,
     preserveAspectRatio: 'none', 'aria-label': 'Перевод страницы'
   });
   const unplaced = [];
@@ -414,15 +446,20 @@ export async function renderPageOverlay(page, items, options = {}) {
     }
     const fontSize = layout.fontSize;
 
-    // Erase the original lettering. When the preparation stage produced a
-    // background patch (real surrounding colours, no flat boxes), use it;
-    // otherwise fall back to the SVG shapes for tests/older cached pages.
+    // Erase the original lettering. An enclosed flat balloon is filled with its
+    // sampled paper colour through the whole contour: pixel masks left Chinese
+    // strokes behind when the ink detector missed thin/anti-aliased glyphs.
+    // Busy artwork, lettering blocks and free text with a prepared erase patch
+    // use the pixel-level patch; tests/legacy cached pages fall back to shapes.
     const outline = 'M' + points.map(p => p.join(' ')).join('L') + 'Z';
-    if (patch) {
+    const solidBubble = Boolean(item.bubble && !item.bubble.letters && !item.bubble.flatTitle && !item.bubble.light);
+    const skipPatch = solidBubble || flatTitle;
+    if (patch && !skipPatch) {
       const image = svgEl('image', {
         href: patch.url, x: sx(patch.x), y: sy(patch.y), width: sx(patch.w), height: sy(patch.h),
         preserveAspectRatio: 'none'
       });
+      if (typeof image.setAttributeNS === 'function') image.setAttributeNS(XLINK_NS, 'xlink:href', patch.url);
       layer.append(image);
     } else if (item.bubble) {
       if (letters) {
@@ -435,10 +472,26 @@ export async function renderPageOverlay(page, items, options = {}) {
           }));
         }
       }
-      if (flatTitle) {
+      if (solidBubble) {
         layer.append(svgEl('path', { d: outline, fill: background }));
-      } else if (letters && (item.bubble.light || !ink || !Array.isArray(ink.runs) || ink.runs.length <= 1)) {
+      } else if (flatTitle) {
         layer.append(svgEl('path', { d: outline, fill: background }));
+      } else if (letters) {
+        if (item.bubble.light || !ink || !Array.isArray(ink.runs) || ink.runs.length <= 1) {
+          layer.append(svgEl('path', { d: outline, fill: background }));
+        } else {
+          const id = 'mt-ink-' + (++overlayClipCounter);
+          const clip = svgEl('clipPath', { id });
+          clip.append(svgEl('path', { d: outline }));
+          const defs = svgEl('defs', {});
+          defs.append(clip);
+          layer.append(defs);
+          const d = ink.runs.map(([x1, y1, x2, y2]) => {
+            const left = Math.floor(sx(x1)) - 1, top = Math.floor(sy(y1)) - 1;
+            return 'M' + left + ' ' + top + 'H' + (Math.ceil(sx(x2)) + 2) + 'V' + (Math.ceil(sy(y2)) + 2) + 'H' + left + 'Z';
+          }).join('');
+          layer.append(svgEl('path', { d, fill: background, 'clip-path': 'url(#' + id + ')' }));
+        }
       } else if (ink && Array.isArray(ink.runs) && ink.runs.length) {
         const id = 'mt-ink-' + (++overlayClipCounter);
         const clip = svgEl('clipPath', { id });
@@ -454,15 +507,21 @@ export async function renderPageOverlay(page, items, options = {}) {
       } else {
         layer.append(svgEl('path', { d: outline, fill: background }));
       }
-    } else {
+    } else if (lines.length) {
       for (const line of lines) {
-        const pad = Math.max(2, sy(line.h) * 0.16);
+        const pad = Math.max(2, Math.max(sx(line.w), sy(line.h)) * 0.12 + Math.min(sx(line.w), sy(line.h)) * 0.16);
         layer.append(svgEl('rect', {
           x: Math.max(0, sx(line.x) - pad), y: Math.max(0, sy(line.y) - pad),
           width: sx(line.w) + pad * 2, height: sy(line.h) + pad * 2,
-          rx: pad, fill: background
+          rx: Math.min(pad, Math.max(2, sy(line.h) * 0.2)), fill: background
         }));
       }
+      layer.append(svgEl('path', { d: outline, fill: 'none' }));
+    } else {
+      layer.append(svgEl('rect', {
+        x: box.x, y: box.y, width: Math.max(1, box.w), height: Math.max(1, box.h),
+        rx: Math.min(box.w, box.h) * 0.08, fill: background
+      }));
       layer.append(svgEl('path', { d: outline, fill: 'none' }));
     }
 
@@ -508,6 +567,6 @@ export async function renderPageOverlay(page, items, options = {}) {
     placed++;
   }
   if (!placed) return { placed: 0, unplaced, svg: null };
-  mountOverlay(img, layer, page.source);
+  mountOverlay(img, layer, page.source, Number(options.revision) || 0);
   return { placed, unplaced, svg: layer };
 }

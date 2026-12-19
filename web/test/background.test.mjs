@@ -412,6 +412,18 @@ test('background: HTTP 413 from one provider falls back to the next provider', a
   assert.match(result.route, /Groq/);
   assert.ok(calls.some(url => url.includes('generativelanguage.googleapis.com')), 'Gemini was tried first');
   assert.ok(calls.some(url => url.includes('api.groq.com')), 'Groq was tried after Gemini 413');
+
+  // The key/provider that just succeeded must be tried FIRST on the next batch,
+  // even though Gemini has a higher nominal quality rank: otherwise every
+  // batch pays the dead provider's timeout before reaching the working one.
+  const geminiCallsBefore = calls.filter(url => url.includes('generativelanguage.googleapis.com')).length;
+  const second = await bg.send({
+    type: 'mt-translate-batch', mode: 'manga', seriesKey: 'manga:example.org:fallback', seriesTitle: 'FB',
+    blocks: [{ id: '0:0', text: 'Again' }], sourceLanguage: 'English'
+  });
+  assert.equal(second.items[0].ru, 'ГРОК: Again');
+  assert.equal(calls.filter(url => url.includes('generativelanguage.googleapis.com')).length, geminiCallsBefore,
+    'preferred Groq key is used directly without retrying Gemini first');
 });
 
 test('background: custom sites are stored/merged into config and site translation is cached', async () => {

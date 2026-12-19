@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { stableId, normKey, comicSeriesTitle, seriesKeyFor, extractJsonObject, truncate } from '../src/shared/util.mjs';
 import { buildRequest, parseAnswer, callProvider, detectProvider, routeFor, PROVIDER_ORDER } from '../src/shared/providers.mjs';
 import { emptyMemory, normalizeMemory, mergeMemory, memoryForPrompt, mergeEntries } from '../src/shared/memory.mjs';
-import { buildTranslationPrompt, planChunks, splitChunk, parseTranslationResponse, buildSeriesProfilePrompt, sanitizeSeriesProfile, profileForPrompt } from '../src/shared/translation.mjs';
+import { buildTranslationPrompt, planChunks, splitChunk, parseTranslationResponse, buildSeriesProfilePrompt, sanitizeSeriesProfile, profileForPrompt, CHUNK_DEFAULTS } from '../src/shared/translation.mjs';
 import { sanitizeRemoteConfig, DEFAULT_REMOTE_CONFIG } from '../src/shared/remote-config.mjs';
 
 test('remote config is sanitized, clamped and merged onto defaults', () => {
@@ -234,7 +234,11 @@ test('prompt construction, chunking and response validation', () => {
   assert.match(prompt, /I thought you had already gone\./);
   assert.match(prompt, /"id":"0:1"/);
   assert.match(prompt, /canonUpdates/);
-  assert.ok(maxTokens >= 700 && maxTokens <= 8192);
+  assert.ok(maxTokens >= 700 && maxTokens <= 4096);
+  // Fixed prompt overhead is sent with every batch; keeping it compact leaves
+  // room for real text on free-tier tokens-per-minute quotas (Groq 8k TPM).
+  assert.ok(prompt.length < 6500, 'base translation prompt stays compact: ' + prompt.length);
+  assert.ok(CHUNK_DEFAULTS.maxChars <= 2500 && CHUNK_DEFAULTS.maxBlocks <= 40, 'default chunk fits free-tier per-request token limits');
 
   const many = Array.from({ length: 9 }, (_, i) => ({ id: String(i), text: 'x'.repeat(300) }));
   const chunks = planChunks(many, { maxChars: 1000, maxBlocks: 40 });

@@ -43,8 +43,14 @@ export function findBubbles({data,width,height},threshold=226) {
       if(y+1<height && white[cell+width]) {white[cell+width]=0;queue[end++]=cell+width;}
     }
     const spanX=right-left+1,spanY=bottom-top+1;
-    if (left<2 || right>=width-2 || top<2 || bottom>=height-2 || spanX<width*.035 || spanY<width*.018 ||
-        spanX>width*.62 || spanY>width*.5 || spanX/spanY>(height<width*.35?16:9) || end/(spanX*spanY)<.43 || end<110) continue;
+    // Wide speech balloons (up to ~90% of the page width) are common in
+    // manhua/manhwa, and balloons cut by the top/bottom panel edge are normal
+    // in vertical scrolling. The old margin and 62% width cutoffs silently
+    // skipped them, leaving their text to fallback masks that could leave
+    // strokes behind. Blank page gutters are already removed above, and the
+    // size/aspect/paper checks below reject full-page white regions.
+    if (spanX<width*.035 || spanY<width*.018 ||
+        spanX>width*.9 || spanY>height*.65 || spanX/spanY>(height<width*.35?16:9) || end/(spanX*spanY)<.43 || end<110) continue;
     const mins=new Int32Array(spanY).fill(width),maxes=new Int32Array(spanY);
     for(let i=0;i<end;i++) {
       const x=queue[i]%width,y=Math.floor(queue[i]/width)-top;

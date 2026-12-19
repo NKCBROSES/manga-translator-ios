@@ -22,9 +22,52 @@ const DEFAULT_SETTINGS = { sourceLanguage: 'auto', sfx: false };
 
 const keySecretCache = new Map();
 const cooldowns = new Map();
+const keyFailures = new Map();
 // Remember the last key/provider that answered successfully and try it first
 // next time (avoids paying for the same failing/oversized provider every batch).
 let preferredKeyId = '';
+const STORE_PROVIDER_HEALTH = 'mt-provider-health';
+let providerHealthLoaded = false;
+
+async function loadProviderHealth() {
+  if (providerHealthLoaded) return;
+  providerHealthLoaded = true;
+  try {
+    const data = await browser.storage.local.get(STORE_PROVIDER_HEALTH);
+    const health = data && data[STORE_PROVIDER_HEALTH];
+    if (!health || typeof health !== 'object') return;
+    const savedAt = Number(health.savedAt) || 0;
+    if (Date.now() - savedAt > 30 * 60_000) return;
+    if (typeof health.preferredKeyId === 'string' && health.preferredKeyId) preferredKeyId = health.preferredKeyId;
+    const now = Date.now();
+    if (health.cooldowns && typeof health.cooldowns === 'object') {
+      for (const [id, until] of Object.entries(health.cooldowns)) {
+        const value = Number(until);
+        if (Number.isFinite(value) && value > now) cooldowns.set(id, Math.min(value, now + 10 * 60_000));
+      }
+    }
+    if (health.failures && typeof health.failures === 'object') {
+      for (const [id, count] of Object.entries(health.failures)) {
+        const value = Number(count);
+        if (Number.isFinite(value) && value > 0) keyFailures.set(id, Math.min(10, Math.round(value)));
+      }
+    }
+  } catch { /* health persistence is optional */ }
+}
+
+function persistProviderHealth() {
+  try {
+    const now = Date.now();
+    const cool = {};
+    for (const [id, until] of cooldowns) if (Number(until) > now) cool[id] = Number(until);
+    const failures = {};
+    for (const [id, count] of keyFailures) if (count > 0) failures[id] = count;
+    const saved = browser.storage.local.set({
+      [STORE_PROVIDER_HEALTH]: { preferredKeyId, cooldowns: cool, failures, savedAt: now }
+    });
+    if (saved && typeof saved.catch === 'function') saved.catch(() => {});
+  } catch { /* ignore storage errors */ }
+}
 
 // ---------------------------------------------------------------------------
 // Native messaging (SafariWebExtensionHandler.swift)
@@ -298,15 +341,19 @@ async function listKeyAccountIds() {
 
 async function callModelWithFallback(prompt, maxTokens, options = {}) {
   const perCallTimeoutMs = Math.max(6000, Number(options.perCallTimeoutMs) || 12_000);
-  const totalTimeoutMs = Math.max(perCallTimeoutMs, Number(options.totalTimeoutMs) || 26_000);
+  const totalTimeoutMs = Math.max(perCallTimeoutMs, Number(options.totalTimeoutMs) || 36_000);
   const startedAt = Date.now();
   let budgetExhausted = false;
+  await loadProviderHealth();
   const available = (await loadKeysMeta()).filter(meta => meta && meta.enabled !== false && PROVIDERS[meta.provider]);
+  // A key that just answered successfully must stay first regardless of the
+  // provider's nominal quality rank: trying a dead/slow provider first on every
+  // batch burned 24 s of the timeout before reaching the working key.
   const ranked = available.map((meta, index) => ({ meta, index })).sort((a, b) => {
-    const rank = (PROVIDER_PRIORITY[a.meta.provider] ?? 9) - (PROVIDER_PRIORITY[b.meta.provider] ?? 9);
-    if (rank) return rank;
     const pref = (a.meta.id === preferredKeyId ? 0 : 1) - (b.meta.id === preferredKeyId ? 0 : 1);
     if (pref) return pref;
+    const rank = (PROVIDER_PRIORITY[a.meta.provider] ?? 9) - (PROVIDER_PRIORITY[b.meta.provider] ?? 9);
+    if (rank) return rank;
     return a.index - b.index;
   });
   const metas = ranked.map(entry => entry.meta);
@@ -339,7 +386,9 @@ async function callModelWithFallback(prompt, maxTokens, options = {}) {
         // Keys that rejected this request as too large are skipped for the
         // next batches (they stay eligible if this was the only working route).
         for (const keyId of truncatedKeys) cooldowns.set(keyId, Date.now() + 90_000);
+        keyFailures.delete(meta.id);
         preferredKeyId = meta.id;
+        persistProviderHealth();
         return { ...result, routeLabel: label, provider: meta.provider, keyId: meta.id };
       } catch (error) {
         if (error.status === 429) {
@@ -360,7 +409,11 @@ async function callModelWithFallback(prompt, maxTokens, options = {}) {
         if (error.status === 401 || error.status === 402 || error.status === 403 || error.status === 404) {
           cooldowns.set(meta.id, Date.now() + 10 * 60_000);
         } else if (error.status >= 500 || error.code === 'timeout') {
-          cooldowns.set(meta.id, Date.now() + 8_000);
+          const failures = (keyFailures.get(meta.id) || 0) + 1;
+          keyFailures.set(meta.id, failures);
+          const wait = Math.min(120_000, 15_000 * Math.pow(2, failures - 1));
+          cooldowns.set(meta.id, Date.now() + wait);
+          nextWake = Math.min(nextWake, Date.now() + wait);
         }
         errors.push(label + ': ' + (error.message || 'ошибка запроса'));
       }
@@ -372,18 +425,20 @@ async function callModelWithFallback(prompt, maxTokens, options = {}) {
       await sleep(wait);
       continue;
     }
-    if (nextWake !== Infinity) {
+    if (attempted === 0 && nextWake !== Infinity) {
+      persistProviderHealth();
       throw Object.assign(new Error('Все ключи сейчас на паузе из-за лимитов API. Повторите через ' + Math.ceil((nextWake - Date.now()) / 1000) + ' с.'), { code: 'cooldown', retryAt: nextWake, details: errors });
     }
     break;
   }
-  if (truncated && errors.every(line => line.includes('запрос слишком большой'))) {
+  persistProviderHealth();
+  if (truncated) {
     throw Object.assign(
-      new Error('Запрос оказался слишком большим для всех доступных моделей и тарифов. ' + errors.slice(0, 2).join(' ')),
+      new Error('Запрос оказался слишком большим для доступных моделей и тарифов. ' + errors.slice(0, 3).join(' ')),
       { code: 'truncated', status: 413, details: errors }
     );
   }
-  const summary = errors.slice(0, 2).join(' ');
+  const summary = errors.slice(0, 3).join(' ');
   throw Object.assign(new Error(summary ? 'Не удалось получить перевод. ' + summary : 'Нет доступных ключей для перевода.'), { code: 'all-failed', details: errors });
 }
 
