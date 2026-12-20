@@ -389,21 +389,39 @@ export async function renderPageOverlay(page, items, options = {}) {
         proportionList: [0.92, 0.80, 0.68, 0.56], stepFactor: brush ? 1.04 : 1.06
       });
     }
+    if (!layout && item.bubble) {
+      // Russian text is longer than the Chinese original. First keep it inside
+      // the real balloon contour with a somewhat smaller but still readable
+      // size instead of expanding a rectangle outside the balloon.
+      const relaxedMustRead = Math.max(14, Math.round(mustRead * 0.62));
+      layout = fitText(ctx, {
+        phrase: String(item.ru), points, center, anchorX, align, boxWidth: box.w, blockHeight,
+        mustRead: relaxedMustRead, startSize: sourceSize || undefined, strong: false, italic, family,
+        stretch: 0.86, maxSizeFactor: (letters || flatTitle) ? 0.95 : 0.55,
+        proportionList: [0.95, 0.86, 0.76, 0.66, 0.56], stepFactor: brush ? 1.04 : 1.06
+      });
+    }
+    if (!layout && item.bubble) {
+      layout = fitText(ctx, {
+        phrase: String(item.ru), points, center, anchorX, align, boxWidth: box.w, blockHeight,
+        mustRead: 1, startSize: sourceSize || undefined, strong: false, italic, family,
+        stretch: 0.80, maxSizeFactor: 0.55,
+        proportionList: [0.96, 0.88, 0.78, 0.68, 0.58, 0.48], stepFactor: 1.04
+      });
+    }
     if (!layout) {
       // Last-resort fallback: fit inside an inset rectangle of the block box.
-      // Dropping a translated bubble to the menu left the original Chinese on
-      // the page, so every recognised phrase must be typeset even if its
-      // detected polygon was imperfect or the Russian text is longer.
       // Free/undetected-bubble blocks have only a thin OCR-line box: expand it
       // around the same centre so Russian text stays readable instead of
-      // shrinking to a 2-3 px dash.
+      // shrinking to a 2-3 px dash. Enclosed balloons must never expand beyond
+      // their own bbox/contour.
       const label = String(item.ru).trim();
       const estLines = Math.max(1, Math.min(6, Math.ceil(label.length / 16)));
       const minFont = Math.max(10, Math.min(mustRead, 60));
       let fx = box.x, fy = box.y, fw = box.w, fh = box.h;
       const needW = Math.min(unitsX * 0.9, Math.ceil(label.length / estLines) * minFont * 0.62);
       const needH = estLines * minFont * 1.3;
-      if (!item.bubble || fh < needH || fw < needW) {
+      if (!item.bubble && (fh < needH || fw < needW)) {
         fw = Math.min(unitsX * 0.9, Math.max(fw, needW));
         fh = Math.min(unitsY * 0.5, Math.max(fh, needH));
         fx = Math.max(0, Math.min(unitsX - fw, box.x + box.w / 2 - fw / 2));
@@ -542,6 +560,18 @@ export async function renderPageOverlay(page, items, options = {}) {
     }
     const halo = Boolean(item.halo) && !flatTitle;
     const haloColor = isDarkColor(color) ? '#ffffff' : '#111111';
+    // Clip typeset bubble text to the balloon contour so a long Russian phrase
+    // can never cross the outline into the artwork or a neighbouring bubble.
+    let textHost = layer;
+    if (item.bubble && !flatTitle) {
+      const clipId = 'mt-text-' + (++overlayClipCounter);
+      const clip = svgEl('clipPath', { id: clipId });
+      clip.append(svgEl('path', { d: outline }));
+      const defs = svgEl('defs', {});
+      defs.append(clip);
+      layer.append(defs);
+      textHost = svgEl('g', { 'clip-path': 'url(#' + clipId + ')' });
+    }
     for (const run of layout.runs) {
       const text = svgEl('text', {
         x: run.x, y: run.baseline, 'font-family': family, 'font-size': fontSize,
@@ -561,8 +591,9 @@ export async function renderPageOverlay(page, items, options = {}) {
         text.setAttribute('paint-order', 'stroke fill');
       }
       text.textContent = run.line;
-      layer.append(text);
+      textHost.append(text);
     }
+    if (textHost !== layer) layer.append(textHost);
     occupied.push({ ...box, area });
     placed++;
   }

@@ -16,10 +16,19 @@ function maskRects(block) {
     // OCR line boxes are always included too: detector rows can be partial
     // (e.g. glow/outline splits a line), and the whole phrase must be erased.
     if (Array.isArray(block.lines)) {
-      for (const line of block.lines) rects.push([line.x, line.y, line.x + line.w, line.y + line.h]);
+      for (const line of block.lines) {
+        const pad = Math.max(0.004, (line.h || 0) * 0.40);
+        rects.push([line.x - pad, line.y - pad, line.x + line.w + pad, line.y + line.h + pad]);
+      }
     }
   } else if (Array.isArray(block.lines) && block.lines.length) {
-    for (const line of block.lines) rects.push([line.x, line.y, line.x + line.w, line.y + line.h]);
+    // Include the white glow/outline around lettering: otherwise white outline
+    // pixels stay unmasked and become the fill source for masked black glyphs,
+    // leaving grey/white rectangles instead of clean background.
+    for (const line of block.lines) {
+      const pad = Math.max(0.004, (line.h || 0) * 0.40);
+      rects.push([line.x - pad, line.y - pad, line.x + line.w + pad, line.y + line.h + pad]);
+    }
   }
   if (!rects.length) {
     const bb = block.bbox;
@@ -177,9 +186,12 @@ export function attachErasePatches(sourceEl, W, H, blocks) {
         const weak = new Uint8Array(n);
         for (let i = 0; i < n; i++) if (candidate[i] && diffs[i] >= weakThr) weak[i] = 1;
         mask = strong;
-        // Grow through weak outline/glow/anti-alias pixels only, 3 pixels max.
-        for (let pass = 0; pass < 3; pass++) {
+        // Grow through weak outline/glow/anti-alias pixels until the whole
+        // connected halo is included. A fixed 3-pass limit left the outer
+        // white outline of Chinese glyphs visible as ghost blocks.
+        for (let pass = 0; pass < 18; pass++) {
           const before = mask.slice();
+          let changed = false;
           for (let y = 0; y < ph; y++) for (let x = 0; x < pw; x++) {
             const i = y * pw + x;
             if (!before[i]) continue;
@@ -188,9 +200,10 @@ export function attachErasePatches(sourceEl, W, H, blocks) {
               const nx = x + dx, ny = y + dy;
               if (nx < 0 || ny < 0 || nx >= pw || ny >= ph) continue;
               const ni = ny * pw + nx;
-              if (weak[ni]) mask[ni] = 1;
+              if (weak[ni] && !mask[ni]) { mask[ni] = 1; changed = true; }
             }
           }
+          if (!changed) break;
         }
           // One extra pixel of safety around every glyph so the ring used as
           // fill source contains only clean background, never grey text edges.
@@ -237,15 +250,27 @@ export function attachErasePatches(sourceEl, W, H, blocks) {
       if (!bgCount) { bgR = 255; bgG = 255; bgB = 255; bgCount = 1; }
       const bg = [bgR / bgCount, bgG / bgCount, bgB / bgCount];
       const bgLum = lumOf(bg[0], bg[1], bg[2]);
+      // Estimate the actual letter colour, not the average of letters + glow.
+      // On light/medium backgrounds that is the dark core of glyphs; a white
+      // outline around black text must not turn the Russian text grey.
       let inkW = 0, inkR = 0, inkG = 0, inkB = 0;
+      let coreW = 0, coreR = 0, coreG = 0, coreB = 0;
       for (const i of masked) {
         const r = orig[i * 4], g = orig[i * 4 + 1], b = orig[i * 4 + 2];
         const dist = Math.max(Math.abs(r - bg[0]), Math.abs(g - bg[1]), Math.abs(b - bg[2]));
         if (dist < 50) continue;
         const w = dist * dist;
         inkR += r * w; inkG += g * w; inkB += b * w; inkW += w;
+        const l = lumOf(r, g, b);
+        const isCore = bgLum >= 120 ? l < Math.min(150, bgLum - 40) : l > Math.max(110, bgLum + 45);
+        if (isCore) { coreR += r; coreG += g; coreB += b; coreW++; }
       }
-      let ink = inkW > 0 ? [inkR / inkW, inkG / inkW, inkB / inkW] : (bgLum > 128 ? [22, 22, 22] : [255, 255, 255]);
+      let ink;
+      if (coreW >= Math.max(3, masked.length * 0.02)) {
+        ink = [coreR / coreW, coreG / coreW, coreB / coreW];
+      } else {
+        ink = inkW > 0 ? [inkR / inkW, inkG / inkW, inkB / inkW] : (bgLum > 128 ? [22, 22, 22] : [255, 255, 255]);
+      }
       let inkLum = lumOf(ink[0], ink[1], ink[2]);
       if (Math.abs(inkLum - bgLum) < 55) {
         ink = bgLum > 128 ? [22, 22, 22] : [255, 255, 255];
@@ -284,7 +309,11 @@ export function attachErasePatches(sourceEl, W, H, blocks) {
       const inkHex = toHex(ink[0], ink[1], ink[2]);
       const bgHex = toHex(bg[0], bg[1], bg[2]);
       if (block.bubble) {
-        block.bubble.background = bgHex;
+        // Keep the real paper fill sampled by the balloon detector; the ring
+        // average around anti-aliased glyphs is slightly darker (e.g. #f0f0f0
+        // instead of #ffffff) and made the whole erased balloon visibly grey.
+        const sampled = /^#[0-9a-f]{6}$/i.test(block.bubble.background || '');
+        if (!sampled || block.bubble.letters || block.bubble.flatTitle) block.bubble.background = bgHex;
         if (!block.bubble.ink) block.bubble.ink = { center: [ux1 + (ux2 - ux1) / 2, uy1 + (uy2 - uy1) / 2], height: uy2 - uy1, runs: [], slanted: false };
         block.bubble.ink.color = inkHex;
       } else {

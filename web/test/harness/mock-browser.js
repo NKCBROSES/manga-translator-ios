@@ -89,6 +89,9 @@
     return new Promise(resolve => setTimeout(() => resolve(value), ms));
   }
 
+  const jobs = new Map();
+  let jobSeq = 0;
+
   async function handle(message) {
     switch (message.type) {
       case 'mt-settings-get':
@@ -119,6 +122,26 @@
         harness.ocrImageSizes.push(typeof message.image === 'string' ? message.image.length : 0);
         return delay(Number(harness.ocrDelayMs) >= 0 ? Number(harness.ocrDelayMs) : 35, { lines: pages[index].map(line => ({ ...line })), width: 800, height: 1400 });
       }
+      case 'mt-translate-batch-start': {
+        const id = 'job' + (++jobSeq);
+        const job = { state: 'pending' };
+        jobs.set(id, job);
+        delay(Number(harness.batchDelayMs) || 120).then(() => handle({ ...message, type: 'mt-translate-batch' })).then(
+          result => {
+            if (result && result.error) { job.state = 'error'; job.error = result; }
+            else { job.state = 'done'; job.result = result || { items: [], route: '' }; }
+          },
+          error => { job.state = 'error'; job.error = { error: String(error && error.message || error) }; }
+        );
+        return { jobId: id };
+      }
+      case 'mt-translate-batch-poll': {
+        const job = jobs.get(message.jobId);
+        if (!job) return { error: 'Задача перевода потерялась, повторяю запрос.', code: 'job-lost' };
+        if (job.state === 'pending') return { pending: true };
+        jobs.delete(message.jobId);
+        return job.state === 'error' ? job.error : job.result;
+      }
       case 'mt-translate-batch': {
         harness.mangaRequests++;
         if (harness.failNextManga) {
@@ -140,7 +163,7 @@
           ru: dictionary[block.text.trim()] || ('Перевод: ' + block.text),
           kind: 'speech'
         }));
-        return delay(220, { items, route: 'Mock Gemini 3.8 Flash', memory: {}, chapterSummary: '' });
+        return delay(Number(harness.batchDelayMs) || 80, { items, route: 'Mock Gemini 3.8 Flash', memory: {}, chapterSummary: '' });
       }
       case 'mt-site-translate': {
         harness.siteRequests++;

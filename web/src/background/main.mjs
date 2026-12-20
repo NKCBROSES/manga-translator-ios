@@ -37,8 +37,13 @@ async function loadProviderHealth() {
     const health = data && data[STORE_PROVIDER_HEALTH];
     if (!health || typeof health !== 'object') return;
     const savedAt = Number(health.savedAt) || 0;
-    if (Date.now() - savedAt > 30 * 60_000) return;
-    if (typeof health.preferredKeyId === 'string' && health.preferredKeyId) preferredKeyId = health.preferredKeyId;
+    const age = Date.now() - savedAt;
+    // Remember the working key across days/sessions: otherwise every new day
+    // starts with the dead/slow provider again and wastes its timeout on every
+    // first batch. Cooldowns are absolute timestamps and only apply while future.
+    if (typeof health.preferredKeyId === 'string' && health.preferredKeyId && age < 7 * 24 * 60 * 60_000) {
+      preferredKeyId = health.preferredKeyId;
+    }
     const now = Date.now();
     if (health.cooldowns && typeof health.cooldowns === 'object') {
       for (const [id, until] of Object.entries(health.cooldowns)) {
@@ -46,7 +51,7 @@ async function loadProviderHealth() {
         if (Number.isFinite(value) && value > now) cooldowns.set(id, Math.min(value, now + 10 * 60_000));
       }
     }
-    if (health.failures && typeof health.failures === 'object') {
+    if (age < 24 * 60 * 60_000 && health.failures && typeof health.failures === 'object') {
       for (const [id, count] of Object.entries(health.failures)) {
         const value = Number(count);
         if (Number.isFinite(value) && value > 0) keyFailures.set(id, Math.min(10, Math.round(value)));
@@ -340,20 +345,36 @@ async function listKeyAccountIds() {
 }
 
 async function callModelWithFallback(prompt, maxTokens, options = {}) {
-  const perCallTimeoutMs = Math.max(6000, Number(options.perCallTimeoutMs) || 12_000);
-  const totalTimeoutMs = Math.max(perCallTimeoutMs, Number(options.totalTimeoutMs) || 36_000);
+  const perCallTimeoutMs = Math.max(6000, Number(options.perCallTimeoutMs) || 20_000);
+  const totalTimeoutMs = Math.max(perCallTimeoutMs, Number(options.totalTimeoutMs) || 45_000);
   const startedAt = Date.now();
   let budgetExhausted = false;
   await loadProviderHealth();
   const available = (await loadKeysMeta()).filter(meta => meta && meta.enabled !== false && PROVIDERS[meta.provider]);
   // A key that just answered successfully must stay first regardless of the
   // provider's nominal quality rank: trying a dead/slow provider first on every
-  // batch burned 24 s of the timeout before reaching the working key.
+  // batch burned 24 s of the timeout before reaching the working key. Keys of
+  // the same working provider (e.g. the second Groq key) also go before other
+  // providers, and keys that repeatedly timed out are penalised so a blocked
+  // provider is not retried before the working one just because of its rank.
+  let preferredMeta = available.find(meta => meta.id === preferredKeyId) || null;
+  if (preferredMeta && (PROVIDER_PRIORITY[preferredMeta.provider] ?? 9) > 2) {
+    // Do not stick to a slow weak fallback (Cloudflare/Cohere) when better
+    // providers are configured; their cooldowns decide availability.
+    preferredMeta = null;
+    preferredKeyId = '';
+  }
+  const preferredProvider = preferredMeta ? preferredMeta.provider : '';
+  const keyScore = meta => {
+    let score = (PROVIDER_PRIORITY[meta.provider] ?? 9) * 10;
+    if (meta.id === preferredKeyId) score -= 100;
+    else if (preferredProvider && meta.provider === preferredProvider) score -= 50;
+    score += Math.min(40, (keyFailures.get(meta.id) || 0) * 12);
+    return score;
+  };
   const ranked = available.map((meta, index) => ({ meta, index })).sort((a, b) => {
-    const pref = (a.meta.id === preferredKeyId ? 0 : 1) - (b.meta.id === preferredKeyId ? 0 : 1);
-    if (pref) return pref;
-    const rank = (PROVIDER_PRIORITY[a.meta.provider] ?? 9) - (PROVIDER_PRIORITY[b.meta.provider] ?? 9);
-    if (rank) return rank;
+    const diff = keyScore(a.meta) - keyScore(b.meta);
+    if (diff) return diff;
     return a.index - b.index;
   });
   const metas = ranked.map(entry => entry.meta);
@@ -387,7 +408,7 @@ async function callModelWithFallback(prompt, maxTokens, options = {}) {
         // next batches (they stay eligible if this was the only working route).
         for (const keyId of truncatedKeys) cooldowns.set(keyId, Date.now() + 90_000);
         keyFailures.delete(meta.id);
-        preferredKeyId = meta.id;
+        if (!options.lockPreferred && (PROVIDER_PRIORITY[meta.provider] ?? 9) <= 2) preferredKeyId = meta.id;
         persistProviderHealth();
         return { ...result, routeLabel: label, provider: meta.provider, keyId: meta.id };
       } catch (error) {
@@ -495,6 +516,56 @@ async function handleTranslateBatch(msg) {
   }
 }
 
+// Safari on iOS drops a runtime.sendMessage response that stays open for more
+// than ~30 seconds (observed as "Фоновая часть расширения не вернула ответ"),
+// even when the work is still running and would succeed a few seconds later.
+// Long model calls therefore run as a short-polled background job: start
+// returns a job id immediately, and the content script polls `pending` until
+// the result/error is ready. Frequent polls also keep the non-persistent
+// background page alive during the request.
+const translateJobs = new Map();
+let translateJobSeq = 0;
+
+function startTranslateJob(msg) {
+  const id = 'tj' + (++translateJobSeq).toString(36) + '-' + Date.now().toString(36);
+  const job = { id, state: 'pending', startedAt: Date.now() };
+  translateJobs.set(id, job);
+  handleTranslateBatch(msg).then(
+    result => {
+      job.state = 'done';
+      job.result = result;
+      job.finishedAt = Date.now();
+      const cleanup = setTimeout(() => { if (translateJobs.get(id) === job) translateJobs.delete(id); }, 120_000);
+      if (cleanup && typeof cleanup.unref === 'function') cleanup.unref();
+    },
+    error => {
+      job.state = 'error';
+      job.error = error || new Error('Ошибка перевода.');
+      job.finishedAt = Date.now();
+      const cleanup = setTimeout(() => { if (translateJobs.get(id) === job) translateJobs.delete(id); }, 120_000);
+      if (cleanup && typeof cleanup.unref === 'function') cleanup.unref();
+    }
+  );
+  return { jobId: id };
+}
+
+function pollTranslateJob(msg) {
+  const id = typeof msg.jobId === 'string' ? msg.jobId : '';
+  const job = translateJobs.get(id);
+  if (!job) {
+    throw Object.assign(new Error('Задача перевода потерялась, повторяю запрос.'), { code: 'job-lost' });
+  }
+  if (job.state === 'pending') return { pending: true };
+  translateJobs.delete(id);
+  if (job.state === 'error') {
+    const error = job.error || {};
+    throw Object.assign(new Error(error.message || 'Ошибка перевода.'), {
+      code: error.code, status: error.status, retryAt: error.retryAt, details: error.details
+    });
+  }
+  return job.result || { items: [], route: '' };
+}
+
 async function handleTranslateBatchInner(msg) {
   const blocks = (Array.isArray(msg.blocks) ? msg.blocks : [])
     .filter(block => block && typeof block.id === 'string' && typeof block.text === 'string' && block.text.trim())
@@ -510,9 +581,14 @@ async function handleTranslateBatchInner(msg) {
   const storageKey = STORE_MEMORY_PREFIX + seriesKey;
   const stored = await browser.storage.local.get(storageKey);
   let memory = normalizeMemory(stored[storageKey], seriesTitle);
+  if (msg.resetChapterSummary && chapter.url) {
+    // A new translation run clears only this chapter's previous running summary.
+    memory.chapters = memory.chapters.filter(item => item.url !== chapter.url);
+  }
   const collected = [];
   const finalUpdate = { chapterSummary: '', overallSummary: '', styleNotes: '' };
   let usedRoute = '';
+  const chunkErrors = [];
 
   // Persistent series profile (genre, setting, canonical terms/characters). It
   // is built once on the first encounter and reused for every later chapter.
@@ -596,9 +672,24 @@ async function handleTranslateBatchInner(msg) {
   }
 
   for (const chunk of planChunks(blocks, remote.chunk)) {
-    await runChunk(chunk, 0);
+    try {
+      await runChunk(chunk, 0);
+    } catch (error) {
+      chunkErrors.push(error);
+      // If some earlier chunks of this request already produced translations,
+      // keep them and let the content script retry only the missing blocks.
+      if (!collected.length) throw error;
+    }
   }
 
+  // Accumulate the chapter summary across the sequential batches of one
+  // chapter instead of overwriting it with only the last 20-30 fragments.
+  const existingChapter = chapter.url ? memory.chapters.find(item => item.url === chapter.url) : null;
+  if (existingChapter && existingChapter.summary && finalUpdate.chapterSummary) {
+    const prev = String(existingChapter.summary).trim();
+    const next = String(finalUpdate.chapterSummary).trim();
+    if (!prev.includes(next)) finalUpdate.chapterSummary = (prev + ' ' + next).slice(0, 1500);
+  }
   if (finalUpdate.chapterSummary || finalUpdate.overallSummary || finalUpdate.styleNotes) {
     memory = mergeMemory(memory, finalUpdate, chapter);
   } else {
@@ -609,7 +700,8 @@ async function handleTranslateBatchInner(msg) {
     items: collected,
     route: usedRoute,
     memory: memoryStats(memory),
-    chapterSummary: finalUpdate.chapterSummary || ''
+    chapterSummary: finalUpdate.chapterSummary || '',
+    partialError: chunkErrors.length ? String(chunkErrors[0] && chunkErrors[0].message || chunkErrors[0]) : ''
   };
 }
 
@@ -689,7 +781,7 @@ function ensureSeriesProfile(seriesKey, info) {
     let rawProfile = null;
     try {
       const prompt = buildSeriesProfilePrompt(profileInfo, research.text);
-      const response = await callModelWithFallback(prompt, 3000, { perCallTimeoutMs: 12_000, totalTimeoutMs: 14_000 });
+      const response = await callModelWithFallback(prompt, 3000, { perCallTimeoutMs: 12_000, totalTimeoutMs: 14_000, lockPreferred: true });
       rawProfile = extractJsonObject(response.text);
     } catch { /* deterministic genre profile below */ }
     const profile = sanitizeSeriesProfile(rawProfile, profileInfo, research);
@@ -1264,6 +1356,8 @@ async function handleMessage(message) {
     case 'mt-site-remove': return handleSiteRemove(message);
     case 'mt-site-list': return { sites: await loadCustomSites() };
     case 'mt-site-translate': return handleSiteTranslate(message);
+    case 'mt-translate-batch-start': return startTranslateJob(message);
+    case 'mt-translate-batch-poll': return pollTranslateJob(message);
     case 'mt-memory-list': return handleMemoryList();
     case 'mt-memory-get': return handleMemoryGet(message);
     case 'mt-memory-delete': return handleMemoryDelete(message);
@@ -1280,7 +1374,8 @@ browser.runtime.onMessage.addListener((message, sender, sendResponse) => {
     result => sendResponse(result === undefined ? { ok: true } : result),
     error => sendResponse({
       error: error && error.message ? error.message : String(error),
-      code: error && error.code, status: error && error.status, retryAt: error && error.retryAt
+      code: error && error.code, status: error && error.status, retryAt: error && error.retryAt,
+      details: error && error.details
     })
   );
   return true;

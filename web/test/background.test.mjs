@@ -426,6 +426,46 @@ test('background: HTTP 413 from one provider falls back to the next provider', a
     'preferred Groq key is used directly without retrying Gemini first');
 });
 
+test('background: long translation runs as short-polled job and accumulates chapter context', async () => {
+  const bg = createSandbox();
+  const log = [];
+  bg.setFetch(llmFetch(log));
+  await bg.send({ type: 'mt-key-add', provider: 'groq', key: 'gsk_fake_key_for_job_poll_test_12345' });
+  const message = {
+    type: 'mt-translate-batch-start', mode: 'manga', seriesKey: 'manga:example.org:job', seriesTitle: 'Job Demo',
+    chapterUrl: 'https://example.org/manga/job/chapter-1', chapterTitle: 'Chapter 1',
+    blocks: [{ id: '0:0', text: 'Hello.' }], sourceLanguage: 'English', resetChapterSummary: true
+  };
+  const started = await bg.send(message);
+  assert.match(started.jobId, /^tj/);
+  let polled = null;
+  for (let i = 0; i < 100; i++) {
+    polled = await bg.send({ type: 'mt-translate-batch-poll', jobId: started.jobId });
+    if (!polled.pending) break;
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  assert.equal(polled.pending, undefined);
+  assert.equal(polled.items[0].ru, 'ПЕРЕВОД: Hello.');
+  assert.match(polled.route, /Groq/);
+  // Second batch of the same chapter without reset keeps the previous summary.
+  const second = await bg.send({ ...message, type: 'mt-translate-batch-poll', jobId: 'none' }).catch(error => error);
+  assert.ok(second instanceof Error, 'unknown job is reported as job-lost');
+  assert.equal(second.response.code, 'job-lost');
+  const started2 = await bg.send({
+    ...message, type: 'mt-translate-batch-start', resetChapterSummary: false,
+    blocks: [{ id: '0:0', text: 'Hello.' }, { id: '0:1', text: 'Again.' }]
+  });
+  let polled2 = null;
+  for (let i = 0; i < 100; i++) {
+    polled2 = await bg.send({ type: 'mt-translate-batch-poll', jobId: started2.jobId });
+    if (!polled2.pending) break;
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  assert.equal(polled2.items.length, 2);
+  const stored = bg.storage.get('mt-memory:manga:example.org:job');
+  assert.equal(stored.chapters[0].summary, 'Глава: 1 реплик. Глава: 2 реплик.');
+});
+
 test('background: custom sites are stored/merged into config and site translation is cached', async () => {
   const bg = createSandbox();
   let providerCalls = 0;

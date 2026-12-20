@@ -1159,7 +1159,7 @@ function joinLines(lines, vertical) {
   return out;
 }
 
-function clusterFreeLines(lines) {
+function clusterFreeLines(lines, gapFactor = 0.62) {
   const n = lines.length;
   const parent = Array.from({ length: n }, (_, i) => i);
   const find = i => { while (parent[i] !== i) { parent[i] = parent[parent[i]]; i = parent[i]; } return i; };
@@ -1174,13 +1174,13 @@ function clusterFreeLines(lines) {
         const gap = Math.max(0, Math.max(a.y, b.y) - Math.min(a.y + a.h, b.y + b.h));
         const overlap = Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x);
         const minW = Math.min(a.w, b.w);
-        if (gap <= h * 0.62 && overlap >= minW * 0.28) union(i, j);
+        if (gap <= h * gapFactor && overlap >= minW * 0.28) union(i, j);
       } else {
         const w = Math.max(a.w, b.w);
         const gap = Math.max(0, Math.max(a.x, b.x) - Math.min(a.x + a.w, b.x + b.w));
         const overlap = Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y);
         const minH = Math.min(a.h, b.h);
-        if (gap <= w * 0.9 && overlap >= minH * 0.3) union(i, j);
+        if (gap <= w * 0.9 * Math.max(1, gapFactor / 0.62) && overlap >= minH * 0.3) union(i, j);
       }
     }
   }
@@ -1219,6 +1219,37 @@ function makeFreeBlock(lines) {
   return { text: text.trim(), lines: sorted, vertical, bubble: null, bbox, polygon, textOnly: false, flat: false };
 }
 
+/**
+ * Two touching balloons (or two separate thoughts inside one detected white
+ * region) must become independent text regions; otherwise their lines are
+ * joined into one phrase and typeset across the balloon outlines.
+ */
+function makeBubbleClusterBlock(lines, bubble) {
+  const vertical = lines.filter(isVerticalLine).length >= lines.length / 2;
+  const sorted = sortReadingOrder(lines, vertical);
+  const text = joinLines(sorted, vertical);
+  if (!text.trim()) return null;
+  const raw = boundsOfLines(sorted, 0.004);
+  const maxPadX = Math.max(0.025, Math.min(0.07, raw.w * 0.22));
+  const maxPadY = Math.max(0.018, Math.min(0.055, raw.h * 0.18));
+  const b = bubble.bbox;
+  const x0 = Math.max(b.x, raw.x - maxPadX), y0 = Math.max(b.y, raw.y - maxPadY);
+  const x1 = Math.min(b.x + b.w, raw.x + raw.w + maxPadX), y1 = Math.min(b.y + b.h, raw.y + raw.h + maxPadY);
+  const bbox = { x: x0, y: y0, w: Math.max(0.005, x1 - x0), h: Math.max(0.005, y1 - y0) };
+  const polygon = [[bbox.x, bbox.y], [bbox.x + bbox.w, bbox.y], [bbox.x + bbox.w, bbox.y + bbox.h], [bbox.x, bbox.y + bbox.h]];
+  const runs = sorted.map(line => [line.x, line.y, line.x + line.w, line.y + line.h]);
+  const ink = {
+    center: [bbox.x + bbox.w / 2, bbox.y + bbox.h / 2],
+    height: bbox.h, runs, slanted: Boolean(bubble.ink && bubble.ink.slanted)
+  };
+  if (bubble.ink && bubble.ink.color) ink.color = bubble.ink.color;
+  const part = {
+    polygon, bbox, background: bubble.background || '#ffffff', ink,
+    lineHeight: bubble.lineHeight
+  };
+  return { text: text.trim(), lines: sorted, vertical, bubble: part, bbox, textOnly: false };
+}
+
 function buildBlocks(lines, bubbles) {
   const buckets = new Map();
   const free = [];
@@ -1239,8 +1270,19 @@ function buildBlocks(lines, bubbles) {
   }
   const blocks = [];
   for (const [index, list] of buckets) {
-    const block = makeBubbleBlock(list, bubbles[index]);
-    if (block) blocks.push(block);
+    const bubble = bubbles[index];
+    // Looser gap threshold inside one bubble: only clearly separate paragraphs
+    // (touching/merged balloons) split; ordinary multi-line speech stays whole.
+    const clusters = clusterFreeLines(list, 1.45);
+    if (clusters.length > 1) {
+      for (const cluster of clusters) {
+        const part = makeBubbleClusterBlock(cluster, bubble);
+        if (part) blocks.push(part);
+      }
+    } else {
+      const block = makeBubbleBlock(list, bubble);
+      if (block) blocks.push(block);
+    }
   }
   for (const cluster of clusterFreeLines(free)) {
     const block = makeFreeBlock(cluster);
@@ -1657,10 +1699,19 @@ function maskRects(block) {
     // OCR line boxes are always included too: detector rows can be partial
     // (e.g. glow/outline splits a line), and the whole phrase must be erased.
     if (Array.isArray(block.lines)) {
-      for (const line of block.lines) rects.push([line.x, line.y, line.x + line.w, line.y + line.h]);
+      for (const line of block.lines) {
+        const pad = Math.max(0.004, (line.h || 0) * 0.40);
+        rects.push([line.x - pad, line.y - pad, line.x + line.w + pad, line.y + line.h + pad]);
+      }
     }
   } else if (Array.isArray(block.lines) && block.lines.length) {
-    for (const line of block.lines) rects.push([line.x, line.y, line.x + line.w, line.y + line.h]);
+    // Include the white glow/outline around lettering: otherwise white outline
+    // pixels stay unmasked and become the fill source for masked black glyphs,
+    // leaving grey/white rectangles instead of clean background.
+    for (const line of block.lines) {
+      const pad = Math.max(0.004, (line.h || 0) * 0.40);
+      rects.push([line.x - pad, line.y - pad, line.x + line.w + pad, line.y + line.h + pad]);
+    }
   }
   if (!rects.length) {
     const bb = block.bbox;
@@ -1818,9 +1869,12 @@ function attachErasePatches(sourceEl, W, H, blocks) {
         const weak = new Uint8Array(n);
         for (let i = 0; i < n; i++) if (candidate[i] && diffs[i] >= weakThr) weak[i] = 1;
         mask = strong;
-        // Grow through weak outline/glow/anti-alias pixels only, 3 pixels max.
-        for (let pass = 0; pass < 3; pass++) {
+        // Grow through weak outline/glow/anti-alias pixels until the whole
+        // connected halo is included. A fixed 3-pass limit left the outer
+        // white outline of Chinese glyphs visible as ghost blocks.
+        for (let pass = 0; pass < 18; pass++) {
           const before = mask.slice();
+          let changed = false;
           for (let y = 0; y < ph; y++) for (let x = 0; x < pw; x++) {
             const i = y * pw + x;
             if (!before[i]) continue;
@@ -1829,9 +1883,10 @@ function attachErasePatches(sourceEl, W, H, blocks) {
               const nx = x + dx, ny = y + dy;
               if (nx < 0 || ny < 0 || nx >= pw || ny >= ph) continue;
               const ni = ny * pw + nx;
-              if (weak[ni]) mask[ni] = 1;
+              if (weak[ni] && !mask[ni]) { mask[ni] = 1; changed = true; }
             }
           }
+          if (!changed) break;
         }
           // One extra pixel of safety around every glyph so the ring used as
           // fill source contains only clean background, never grey text edges.
@@ -1878,15 +1933,27 @@ function attachErasePatches(sourceEl, W, H, blocks) {
       if (!bgCount) { bgR = 255; bgG = 255; bgB = 255; bgCount = 1; }
       const bg = [bgR / bgCount, bgG / bgCount, bgB / bgCount];
       const bgLum = lumOf(bg[0], bg[1], bg[2]);
+      // Estimate the actual letter colour, not the average of letters + glow.
+      // On light/medium backgrounds that is the dark core of glyphs; a white
+      // outline around black text must not turn the Russian text grey.
       let inkW = 0, inkR = 0, inkG = 0, inkB = 0;
+      let coreW = 0, coreR = 0, coreG = 0, coreB = 0;
       for (const i of masked) {
         const r = orig[i * 4], g = orig[i * 4 + 1], b = orig[i * 4 + 2];
         const dist = Math.max(Math.abs(r - bg[0]), Math.abs(g - bg[1]), Math.abs(b - bg[2]));
         if (dist < 50) continue;
         const w = dist * dist;
         inkR += r * w; inkG += g * w; inkB += b * w; inkW += w;
+        const l = lumOf(r, g, b);
+        const isCore = bgLum >= 120 ? l < Math.min(150, bgLum - 40) : l > Math.max(110, bgLum + 45);
+        if (isCore) { coreR += r; coreG += g; coreB += b; coreW++; }
       }
-      let ink = inkW > 0 ? [inkR / inkW, inkG / inkW, inkB / inkW] : (bgLum > 128 ? [22, 22, 22] : [255, 255, 255]);
+      let ink;
+      if (coreW >= Math.max(3, masked.length * 0.02)) {
+        ink = [coreR / coreW, coreG / coreW, coreB / coreW];
+      } else {
+        ink = inkW > 0 ? [inkR / inkW, inkG / inkW, inkB / inkW] : (bgLum > 128 ? [22, 22, 22] : [255, 255, 255]);
+      }
       let inkLum = lumOf(ink[0], ink[1], ink[2]);
       if (Math.abs(inkLum - bgLum) < 55) {
         ink = bgLum > 128 ? [22, 22, 22] : [255, 255, 255];
@@ -1925,7 +1992,11 @@ function attachErasePatches(sourceEl, W, H, blocks) {
       const inkHex = toHex(ink[0], ink[1], ink[2]);
       const bgHex = toHex(bg[0], bg[1], bg[2]);
       if (block.bubble) {
-        block.bubble.background = bgHex;
+        // Keep the real paper fill sampled by the balloon detector; the ring
+        // average around anti-aliased glyphs is slightly darker (e.g. #f0f0f0
+        // instead of #ffffff) and made the whole erased balloon visibly grey.
+        const sampled = /^#[0-9a-f]{6}$/i.test(block.bubble.background || '');
+        if (!sampled || block.bubble.letters || block.bubble.flatTitle) block.bubble.background = bgHex;
         if (!block.bubble.ink) block.bubble.ink = { center: [ux1 + (ux2 - ux1) / 2, uy1 + (uy2 - uy1) / 2], height: uy2 - uy1, runs: [], slanted: false };
         block.bubble.ink.color = inkHex;
       } else {
@@ -2330,21 +2401,39 @@ async function renderPageOverlay(page, items, options = {}) {
         proportionList: [0.92, 0.80, 0.68, 0.56], stepFactor: brush ? 1.04 : 1.06
       });
     }
+    if (!layout && item.bubble) {
+      // Russian text is longer than the Chinese original. First keep it inside
+      // the real balloon contour with a somewhat smaller but still readable
+      // size instead of expanding a rectangle outside the balloon.
+      const relaxedMustRead = Math.max(14, Math.round(mustRead * 0.62));
+      layout = fitText(ctx, {
+        phrase: String(item.ru), points, center, anchorX, align, boxWidth: box.w, blockHeight,
+        mustRead: relaxedMustRead, startSize: sourceSize || undefined, strong: false, italic, family,
+        stretch: 0.86, maxSizeFactor: (letters || flatTitle) ? 0.95 : 0.55,
+        proportionList: [0.95, 0.86, 0.76, 0.66, 0.56], stepFactor: brush ? 1.04 : 1.06
+      });
+    }
+    if (!layout && item.bubble) {
+      layout = fitText(ctx, {
+        phrase: String(item.ru), points, center, anchorX, align, boxWidth: box.w, blockHeight,
+        mustRead: 1, startSize: sourceSize || undefined, strong: false, italic, family,
+        stretch: 0.80, maxSizeFactor: 0.55,
+        proportionList: [0.96, 0.88, 0.78, 0.68, 0.58, 0.48], stepFactor: 1.04
+      });
+    }
     if (!layout) {
       // Last-resort fallback: fit inside an inset rectangle of the block box.
-      // Dropping a translated bubble to the menu left the original Chinese on
-      // the page, so every recognised phrase must be typeset even if its
-      // detected polygon was imperfect or the Russian text is longer.
       // Free/undetected-bubble blocks have only a thin OCR-line box: expand it
       // around the same centre so Russian text stays readable instead of
-      // shrinking to a 2-3 px dash.
+      // shrinking to a 2-3 px dash. Enclosed balloons must never expand beyond
+      // their own bbox/contour.
       const label = String(item.ru).trim();
       const estLines = Math.max(1, Math.min(6, Math.ceil(label.length / 16)));
       const minFont = Math.max(10, Math.min(mustRead, 60));
       let fx = box.x, fy = box.y, fw = box.w, fh = box.h;
       const needW = Math.min(unitsX * 0.9, Math.ceil(label.length / estLines) * minFont * 0.62);
       const needH = estLines * minFont * 1.3;
-      if (!item.bubble || fh < needH || fw < needW) {
+      if (!item.bubble && (fh < needH || fw < needW)) {
         fw = Math.min(unitsX * 0.9, Math.max(fw, needW));
         fh = Math.min(unitsY * 0.5, Math.max(fh, needH));
         fx = Math.max(0, Math.min(unitsX - fw, box.x + box.w / 2 - fw / 2));
@@ -2483,6 +2572,18 @@ async function renderPageOverlay(page, items, options = {}) {
     }
     const halo = Boolean(item.halo) && !flatTitle;
     const haloColor = isDarkColor(color) ? '#ffffff' : '#111111';
+    // Clip typeset bubble text to the balloon contour so a long Russian phrase
+    // can never cross the outline into the artwork or a neighbouring bubble.
+    let textHost = layer;
+    if (item.bubble && !flatTitle) {
+      const clipId = 'mt-text-' + (++overlayClipCounter);
+      const clip = svgEl('clipPath', { id: clipId });
+      clip.append(svgEl('path', { d: outline }));
+      const defs = svgEl('defs', {});
+      defs.append(clip);
+      layer.append(defs);
+      textHost = svgEl('g', { 'clip-path': 'url(#' + clipId + ')' });
+    }
     for (const run of layout.runs) {
       const text = svgEl('text', {
         x: run.x, y: run.baseline, 'font-family': family, 'font-size': fontSize,
@@ -2502,8 +2603,9 @@ async function renderPageOverlay(page, items, options = {}) {
         text.setAttribute('paint-order', 'stroke fill');
       }
       text.textContent = run.line;
-      layer.append(text);
+      textHost.append(text);
     }
+    if (textHost !== layer) layer.append(textHost);
     occupied.push({ ...box, area });
     placed++;
   }
@@ -2678,7 +2780,7 @@ function sendMessage(message, timeoutMs = 60_000) {
       clearTimeout(timer);
       if (response && response.error) {
         reject(Object.assign(new Error(response.error), {
-          code: response.code, status: response.status, retryAt: response.retryAt
+          code: response.code, status: response.status, retryAt: response.retryAt, details: response.details
         }));
       } else if (response === undefined || response === null) {
         // Safari sometimes resolves sendMessage with undefined when the
@@ -3464,20 +3566,54 @@ function orderPendingStates(states, all) {
   return ordered;
 }
 
+/**
+ * Starts a background translation job and polls it with short messages.
+ * A single runtime.sendMessage kept open for 30+ seconds is dropped by Safari
+ * on iOS (observed as `empty-response` even when the model answered later).
+ */
+async function requestTranslationJob(message, ctx) {
+  const started = await sendMessage({ ...message, type: 'mt-translate-batch-start' }, 15_000);
+  if (!started || typeof started.jobId !== 'string' || !started.jobId) {
+    throw Object.assign(new Error('Фоновая часть расширения не запустила перевод.'), { code: 'empty-response' });
+  }
+  const startedAt = performance.now();
+  const deadline = startedAt + 300_000;
+  let lastPendingUi = 0;
+  while (performance.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 450));
+    const elapsedSeconds = (performance.now() - startedAt) / 1000;
+    if (elapsedSeconds - lastPendingUi >= 1.5) {
+      lastPendingUi = elapsedSeconds;
+      if (typeof ctx.onPending === 'function') {
+        try { ctx.onPending(elapsedSeconds); } catch { /* UI only */ }
+      }
+    }
+    const poll = await sendMessage({ type: 'mt-translate-batch-poll', jobId: started.jobId }, 15_000);
+    if (!poll) {
+      throw Object.assign(new Error('Фоновая часть расширения не вернула ответ.'), { code: 'empty-response' });
+    }
+    if (poll.pending) continue;
+    return poll;
+  }
+  throw Object.assign(new Error('Перевод занимает слишком долго, повторяю запрос.'), { code: 'timeout' });
+}
+
 async function runTranslationBatch(group, ctx, depth = 0) {
   const blocks = group.flatMap(entry => entry.blocks);
   if (!blocks.length) return { ok: true, applied: 0, missing: 0, error: '', code: '' };
   const started = performance.now();
   try {
-    const response = await sendMessage({
-      type: 'mt-translate-batch', mode: 'manga', seriesKey: ctx.seriesKey, seriesTitle: ctx.seriesTitle,
+    const response = await requestTranslationJob({
+      mode: 'manga', seriesKey: ctx.seriesKey, seriesTitle: ctx.seriesTitle,
       chapterUrl: location.href, chapterTitle: ctx.chapterTitle,
       blocks: blocks.map(block => ({ id: block.localId, text: block.text })),
-      sourceLanguage: settings.sourceLanguage
-    }, 60_000);
+      sourceLanguage: settings.sourceLanguage,
+      resetChapterSummary: !ctx.chapterResetSent
+    }, ctx);
     if (!response || !Array.isArray(response.items)) {
       throw Object.assign(new Error('Сервис перевода вернул пустой ответ.'), { code: 'empty-response' });
     }
+    ctx.chapterResetSent = true;
     const byId = new Map();
     for (const item of response.items) {
       if (!item || typeof item.id !== 'string') continue;
@@ -3516,8 +3652,11 @@ async function runTranslationBatch(group, ctx, depth = 0) {
   } catch (error) {
     const code = (error && error.code) || '';
     const message = (error && error.message) || String(error);
-    traceDiag('Текст: ошибка за ' + Math.round(performance.now() - started) + ' мс · ' + message + (code ? ' [' + code + ']' : ''));
-    const splittable = code === 'truncated' || code === 'response-format' || code === 'empty-response' || /слишком больш/i.test(message);
+    const detailText = Array.isArray(error && error.details) && error.details.length
+      ? ' · попытки: ' + error.details.slice(0, 6).join(' | ') : '';
+    traceDiag('Текст: ошибка за ' + Math.round(performance.now() - started) + ' мс · ' + message + (code ? ' [' + code + ']' : '') + detailText);
+    const splittable = code === 'truncated' || code === 'response-format' || code === 'job-lost' ||
+      code === 'disconnected' || code === 'empty-response' || /слишком больш/i.test(message);
     if (splittable && depth < 2) {
       if (group.length > 1) {
         const middle = Math.ceil(group.length / 2);
@@ -3545,8 +3684,11 @@ async function runTranslationBatch(group, ctx, depth = 0) {
     }
     if (!ctx.logSent) {
       ctx.logSent = true;
-      try { ctx.logUrl = await uploadLog('translate-error'); }
-      catch (logError) { traceDiag('Отправка лога: ошибка · ' + ((logError && logError.message) || logError)); }
+      // Never wait for the log upload before continuing translation: it used
+      // to block the UI for 13-15 seconds right when an error occurred.
+      uploadLog('translate-error')
+        .then(url => { ctx.logUrl = url; })
+        .catch(logError => traceDiag('Отправка лога: ошибка · ' + ((logError && logError.message) || logError)));
     }
     if (!ctx.lastNotifiedAt || Date.now() - ctx.lastNotifiedAt > 10_000) {
       ctx.lastNotifiedAt = Date.now();
@@ -3684,7 +3826,10 @@ async function translateManga(job, options = {}) {
   const ctx = {
     job, auto, seriesKey, seriesTitle, chapterTitle,
     logSent: false, lastErrorText: '', lastErrorCode: '', lastRoute: '', anySuccess: false,
-    lastNotifiedAt: 0
+    lastNotifiedAt: 0, chapterResetSent: false,
+    onPending(seconds) {
+      notify('Перевод главы · ' + counters.done + ' из ' + total + ' · жду ответ модели (' + Math.round(seconds) + ' с)…', 0);
+    }
   };
 
   // Download, OCR and detect all chapter pages in the background, not only the
@@ -3764,46 +3909,40 @@ async function translateManga(job, options = {}) {
     return state.page ? state : null;
   }
 
-  const PAGE_BATCH_MAX_BLOCKS = 24;
-  const PAGE_BATCH_MAX_CHARS = 1400;
+  // Fewer, larger requests: each request carries a lot of scene context, so
+  // pronouns/terms stay coherent and the fixed prompt overhead is paid fewer
+  // times per chapter (important for free-tier tokens-per-minute quotas).
+  const PAGE_GROUP_PLAN = [1, 4, 12, 28, 48, 48, 48, 48, 48];
   async function processStateList(list, firstPageAlone) {
     let cursor = 0;
-    let firstGroup = firstPageAlone;
+    let planIndex = firstPageAlone ? 0 : 1;
     while (cursor < list.length && !job.aborted && !ctx.stopFurther) {
+      const pageCount = PAGE_GROUP_PLAN[Math.min(planIndex, PAGE_GROUP_PLAN.length - 1)];
+      planIndex++;
+      const stateSlice = list.slice(cursor, cursor + pageCount);
+      cursor += stateSlice.length;
       const group = [];
       let blockCount = 0;
-      let charCount = 0;
-      while (cursor < list.length && !job.aborted) {
-        const state = list[cursor];
+      for (const state of stateSlice) {
+        if (job.aborted) break;
         const ready = await waitPrep(state);
-        if (!ready) {
-          cursor++;
-          continue;
-        }
+        if (!ready) continue;
         if (state.done) {
           if (!state.countedDone) {
             state.countedDone = true;
             counters.done++;
             if (state.page.blocks.length === 0) traceDiag('Стр. ' + state.displayNumber + ': размещено 0 из 0 · в меню 0');
           }
-          cursor++;
           continue;
         }
         const needed = state.page.blocks.filter(block => !state.translations.has(block.localId));
         if (!needed.length) {
           await finalizeStateOverlay(state, counters);
-          cursor++;
           continue;
         }
-        const needChars = needed.reduce((sum, block) => sum + String(block.text || '').length, 0);
-        if (group.length && (blockCount + needed.length > PAGE_BATCH_MAX_BLOCKS || charCount + needChars > PAGE_BATCH_MAX_CHARS)) break;
         group.push({ state, blocks: needed });
         blockCount += needed.length;
-        charCount += needChars;
-        cursor++;
-        if (firstGroup) break;
       }
-      firstGroup = false;
       if (!group.length) continue;
       notify('Перевод главы · ' + counters.done + ' из ' + total + ' · перевожу текст (' + blockCount + ' фрагм.)…', 0);
       const result = await runTranslationBatch(group, ctx, 0);
@@ -3816,9 +3955,9 @@ async function translateManga(job, options = {}) {
       queueOverlaySync(0);
       notify('Перевод главы · ' + counters.done + ' из ' + total + (ctx.lastRoute ? ' · ' + ctx.lastRoute : ''), 0);
       if (!result.ok && result.applied === 0 && result.code !== 'missing') {
-        // Every provider failed for this request; do not spend the same 36 s
-        // timeout on each remaining batch. The auto-retry timer will resume
-        // the chapter after the provider cooldown.
+        // Every provider failed for this request; do not spend the same timeout
+        // on each remaining batch. The auto-retry timer will resume the chapter
+        // after the provider cooldown.
         ctx.stopFurther = true;
       }
     }
@@ -3837,10 +3976,10 @@ async function translateManga(job, options = {}) {
   const remaining = ordered.filter(state => !state.done);
   const failed = remaining.length;
   if (!counters.done && failed) {
-    let logUrl = ctx.logUrl || '';
+    const logUrl = ctx.logUrl || '';
     if (!ctx.logSent) {
-      try { logUrl = await uploadLog('prepare-failed'); }
-      catch (error) { traceDiag('Отправка лога: ошибка · ' + ((error && error.message) || error)); }
+      ctx.logSent = true;
+      uploadLog('prepare-failed').catch(error => traceDiag('Отправка лога: ошибка · ' + ((error && error.message) || error)));
     }
     const retrySeconds = options.single ? 0 : scheduleAutoRetry(failed, ctx);
     if (!options.single && retrySeconds > 0 && !autoFollow) startFollowing();
@@ -4058,11 +4197,15 @@ async function translateNovel(job) {
     notify('Перевод новеллы · ' + translated + ' из ' + total + ' абзацев…', 0);
     let response;
     try {
-      response = await sendMessage({
-        type: 'mt-translate-batch', mode: 'novel', seriesKey, seriesTitle,
+      response = await requestTranslationJob({
+        mode: 'novel', seriesKey, seriesTitle,
         chapterUrl: location.href, chapterTitle, sourceLanguage: settings.sourceLanguage,
         blocks: chunk.map(record => ({ id: record.id, text: record.text }))
-      }, 60_000);
+      }, {
+        onPending(seconds) {
+          notify('Перевод новеллы · ' + translated + ' из ' + total + ' абзацев · жду ответ модели (' + Math.round(seconds) + ' с)…', 0);
+        }
+      });
     } catch (error) {
       notify(((error && error.message) || 'Ошибка перевода') + ' Готовые абзацы остались на месте.', 6500);
       return;
@@ -4106,7 +4249,9 @@ function showOriginal() {
 
 async function startTranslation(options = {}) {
   if (busy) {
-    notify('Перевод уже идёт. Подождите или остановите его через долгое нажатие на кнопку.', 3000);
+    const current = ui('mt-note');
+    const status = current && !current.hidden ? String(current.textContent || '').trim() : '';
+    notify((status ? status + ' · ' : 'Перевод уже идёт. ') + 'Подождите или остановите через долгое нажатие на кнопку.', 3500);
     return;
   }
   try {

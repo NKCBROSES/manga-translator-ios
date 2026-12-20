@@ -235,10 +235,11 @@ test('prompt construction, chunking and response validation', () => {
   assert.match(prompt, /"id":"0:1"/);
   assert.match(prompt, /canonUpdates/);
   assert.ok(maxTokens >= 700 && maxTokens <= 4096);
-  // Fixed prompt overhead is sent with every batch; keeping it compact leaves
-  // room for real text on free-tier tokens-per-minute quotas (Groq 8k TPM).
-  assert.ok(prompt.length < 6500, 'base translation prompt stays compact: ' + prompt.length);
-  assert.ok(CHUNK_DEFAULTS.maxChars <= 2500 && CHUNK_DEFAULTS.maxBlocks <= 40, 'default chunk fits free-tier per-request token limits');
+  // Literary-quality rules and large scene context matter more than shaving
+  // the prompt: batches are larger and the model is asked to self-edit drafts.
+  assert.match(prompt, /литературн[\s\S]*редактор/);
+  assert.equal(CHUNK_DEFAULTS.maxChars, 5000);
+  assert.equal(CHUNK_DEFAULTS.maxBlocks, 80);
 
   const many = Array.from({ length: 9 }, (_, i) => ({ id: String(i), text: 'x'.repeat(300) }));
   const chunks = planChunks(many, { maxChars: 1000, maxBlocks: 40 });

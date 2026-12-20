@@ -66,7 +66,7 @@ function sendMessage(message, timeoutMs = 60_000) {
       clearTimeout(timer);
       if (response && response.error) {
         reject(Object.assign(new Error(response.error), {
-          code: response.code, status: response.status, retryAt: response.retryAt
+          code: response.code, status: response.status, retryAt: response.retryAt, details: response.details
         }));
       } else if (response === undefined || response === null) {
         // Safari sometimes resolves sendMessage with undefined when the
@@ -852,20 +852,54 @@ function orderPendingStates(states, all) {
   return ordered;
 }
 
+/**
+ * Starts a background translation job and polls it with short messages.
+ * A single runtime.sendMessage kept open for 30+ seconds is dropped by Safari
+ * on iOS (observed as `empty-response` even when the model answered later).
+ */
+async function requestTranslationJob(message, ctx) {
+  const started = await sendMessage({ ...message, type: 'mt-translate-batch-start' }, 15_000);
+  if (!started || typeof started.jobId !== 'string' || !started.jobId) {
+    throw Object.assign(new Error('Фоновая часть расширения не запустила перевод.'), { code: 'empty-response' });
+  }
+  const startedAt = performance.now();
+  const deadline = startedAt + 300_000;
+  let lastPendingUi = 0;
+  while (performance.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 450));
+    const elapsedSeconds = (performance.now() - startedAt) / 1000;
+    if (elapsedSeconds - lastPendingUi >= 1.5) {
+      lastPendingUi = elapsedSeconds;
+      if (typeof ctx.onPending === 'function') {
+        try { ctx.onPending(elapsedSeconds); } catch { /* UI only */ }
+      }
+    }
+    const poll = await sendMessage({ type: 'mt-translate-batch-poll', jobId: started.jobId }, 15_000);
+    if (!poll) {
+      throw Object.assign(new Error('Фоновая часть расширения не вернула ответ.'), { code: 'empty-response' });
+    }
+    if (poll.pending) continue;
+    return poll;
+  }
+  throw Object.assign(new Error('Перевод занимает слишком долго, повторяю запрос.'), { code: 'timeout' });
+}
+
 async function runTranslationBatch(group, ctx, depth = 0) {
   const blocks = group.flatMap(entry => entry.blocks);
   if (!blocks.length) return { ok: true, applied: 0, missing: 0, error: '', code: '' };
   const started = performance.now();
   try {
-    const response = await sendMessage({
-      type: 'mt-translate-batch', mode: 'manga', seriesKey: ctx.seriesKey, seriesTitle: ctx.seriesTitle,
+    const response = await requestTranslationJob({
+      mode: 'manga', seriesKey: ctx.seriesKey, seriesTitle: ctx.seriesTitle,
       chapterUrl: location.href, chapterTitle: ctx.chapterTitle,
       blocks: blocks.map(block => ({ id: block.localId, text: block.text })),
-      sourceLanguage: settings.sourceLanguage
-    }, 60_000);
+      sourceLanguage: settings.sourceLanguage,
+      resetChapterSummary: !ctx.chapterResetSent
+    }, ctx);
     if (!response || !Array.isArray(response.items)) {
       throw Object.assign(new Error('Сервис перевода вернул пустой ответ.'), { code: 'empty-response' });
     }
+    ctx.chapterResetSent = true;
     const byId = new Map();
     for (const item of response.items) {
       if (!item || typeof item.id !== 'string') continue;
@@ -904,8 +938,11 @@ async function runTranslationBatch(group, ctx, depth = 0) {
   } catch (error) {
     const code = (error && error.code) || '';
     const message = (error && error.message) || String(error);
-    traceDiag('Текст: ошибка за ' + Math.round(performance.now() - started) + ' мс · ' + message + (code ? ' [' + code + ']' : ''));
-    const splittable = code === 'truncated' || code === 'response-format' || code === 'empty-response' || /слишком больш/i.test(message);
+    const detailText = Array.isArray(error && error.details) && error.details.length
+      ? ' · попытки: ' + error.details.slice(0, 6).join(' | ') : '';
+    traceDiag('Текст: ошибка за ' + Math.round(performance.now() - started) + ' мс · ' + message + (code ? ' [' + code + ']' : '') + detailText);
+    const splittable = code === 'truncated' || code === 'response-format' || code === 'job-lost' ||
+      code === 'disconnected' || code === 'empty-response' || /слишком больш/i.test(message);
     if (splittable && depth < 2) {
       if (group.length > 1) {
         const middle = Math.ceil(group.length / 2);
@@ -933,8 +970,11 @@ async function runTranslationBatch(group, ctx, depth = 0) {
     }
     if (!ctx.logSent) {
       ctx.logSent = true;
-      try { ctx.logUrl = await uploadLog('translate-error'); }
-      catch (logError) { traceDiag('Отправка лога: ошибка · ' + ((logError && logError.message) || logError)); }
+      // Never wait for the log upload before continuing translation: it used
+      // to block the UI for 13-15 seconds right when an error occurred.
+      uploadLog('translate-error')
+        .then(url => { ctx.logUrl = url; })
+        .catch(logError => traceDiag('Отправка лога: ошибка · ' + ((logError && logError.message) || logError)));
     }
     if (!ctx.lastNotifiedAt || Date.now() - ctx.lastNotifiedAt > 10_000) {
       ctx.lastNotifiedAt = Date.now();
@@ -1072,7 +1112,10 @@ async function translateManga(job, options = {}) {
   const ctx = {
     job, auto, seriesKey, seriesTitle, chapterTitle,
     logSent: false, lastErrorText: '', lastErrorCode: '', lastRoute: '', anySuccess: false,
-    lastNotifiedAt: 0
+    lastNotifiedAt: 0, chapterResetSent: false,
+    onPending(seconds) {
+      notify('Перевод главы · ' + counters.done + ' из ' + total + ' · жду ответ модели (' + Math.round(seconds) + ' с)…', 0);
+    }
   };
 
   // Download, OCR and detect all chapter pages in the background, not only the
@@ -1152,46 +1195,40 @@ async function translateManga(job, options = {}) {
     return state.page ? state : null;
   }
 
-  const PAGE_BATCH_MAX_BLOCKS = 24;
-  const PAGE_BATCH_MAX_CHARS = 1400;
+  // Fewer, larger requests: each request carries a lot of scene context, so
+  // pronouns/terms stay coherent and the fixed prompt overhead is paid fewer
+  // times per chapter (important for free-tier tokens-per-minute quotas).
+  const PAGE_GROUP_PLAN = [1, 4, 12, 28, 48, 48, 48, 48, 48];
   async function processStateList(list, firstPageAlone) {
     let cursor = 0;
-    let firstGroup = firstPageAlone;
+    let planIndex = firstPageAlone ? 0 : 1;
     while (cursor < list.length && !job.aborted && !ctx.stopFurther) {
+      const pageCount = PAGE_GROUP_PLAN[Math.min(planIndex, PAGE_GROUP_PLAN.length - 1)];
+      planIndex++;
+      const stateSlice = list.slice(cursor, cursor + pageCount);
+      cursor += stateSlice.length;
       const group = [];
       let blockCount = 0;
-      let charCount = 0;
-      while (cursor < list.length && !job.aborted) {
-        const state = list[cursor];
+      for (const state of stateSlice) {
+        if (job.aborted) break;
         const ready = await waitPrep(state);
-        if (!ready) {
-          cursor++;
-          continue;
-        }
+        if (!ready) continue;
         if (state.done) {
           if (!state.countedDone) {
             state.countedDone = true;
             counters.done++;
             if (state.page.blocks.length === 0) traceDiag('Стр. ' + state.displayNumber + ': размещено 0 из 0 · в меню 0');
           }
-          cursor++;
           continue;
         }
         const needed = state.page.blocks.filter(block => !state.translations.has(block.localId));
         if (!needed.length) {
           await finalizeStateOverlay(state, counters);
-          cursor++;
           continue;
         }
-        const needChars = needed.reduce((sum, block) => sum + String(block.text || '').length, 0);
-        if (group.length && (blockCount + needed.length > PAGE_BATCH_MAX_BLOCKS || charCount + needChars > PAGE_BATCH_MAX_CHARS)) break;
         group.push({ state, blocks: needed });
         blockCount += needed.length;
-        charCount += needChars;
-        cursor++;
-        if (firstGroup) break;
       }
-      firstGroup = false;
       if (!group.length) continue;
       notify('Перевод главы · ' + counters.done + ' из ' + total + ' · перевожу текст (' + blockCount + ' фрагм.)…', 0);
       const result = await runTranslationBatch(group, ctx, 0);
@@ -1204,9 +1241,9 @@ async function translateManga(job, options = {}) {
       queueOverlaySync(0);
       notify('Перевод главы · ' + counters.done + ' из ' + total + (ctx.lastRoute ? ' · ' + ctx.lastRoute : ''), 0);
       if (!result.ok && result.applied === 0 && result.code !== 'missing') {
-        // Every provider failed for this request; do not spend the same 36 s
-        // timeout on each remaining batch. The auto-retry timer will resume
-        // the chapter after the provider cooldown.
+        // Every provider failed for this request; do not spend the same timeout
+        // on each remaining batch. The auto-retry timer will resume the chapter
+        // after the provider cooldown.
         ctx.stopFurther = true;
       }
     }
@@ -1225,10 +1262,10 @@ async function translateManga(job, options = {}) {
   const remaining = ordered.filter(state => !state.done);
   const failed = remaining.length;
   if (!counters.done && failed) {
-    let logUrl = ctx.logUrl || '';
+    const logUrl = ctx.logUrl || '';
     if (!ctx.logSent) {
-      try { logUrl = await uploadLog('prepare-failed'); }
-      catch (error) { traceDiag('Отправка лога: ошибка · ' + ((error && error.message) || error)); }
+      ctx.logSent = true;
+      uploadLog('prepare-failed').catch(error => traceDiag('Отправка лога: ошибка · ' + ((error && error.message) || error)));
     }
     const retrySeconds = options.single ? 0 : scheduleAutoRetry(failed, ctx);
     if (!options.single && retrySeconds > 0 && !autoFollow) startFollowing();
@@ -1446,11 +1483,15 @@ async function translateNovel(job) {
     notify('Перевод новеллы · ' + translated + ' из ' + total + ' абзацев…', 0);
     let response;
     try {
-      response = await sendMessage({
-        type: 'mt-translate-batch', mode: 'novel', seriesKey, seriesTitle,
+      response = await requestTranslationJob({
+        mode: 'novel', seriesKey, seriesTitle,
         chapterUrl: location.href, chapterTitle, sourceLanguage: settings.sourceLanguage,
         blocks: chunk.map(record => ({ id: record.id, text: record.text }))
-      }, 60_000);
+      }, {
+        onPending(seconds) {
+          notify('Перевод новеллы · ' + translated + ' из ' + total + ' абзацев · жду ответ модели (' + Math.round(seconds) + ' с)…', 0);
+        }
+      });
     } catch (error) {
       notify(((error && error.message) || 'Ошибка перевода') + ' Готовые абзацы остались на месте.', 6500);
       return;
@@ -1494,7 +1535,9 @@ function showOriginal() {
 
 async function startTranslation(options = {}) {
   if (busy) {
-    notify('Перевод уже идёт. Подождите или остановите его через долгое нажатие на кнопку.', 3000);
+    const current = ui('mt-note');
+    const status = current && !current.hidden ? String(current.textContent || '').trim() : '';
+    notify((status ? status + ' · ' : 'Перевод уже идёт. ') + 'Подождите или остановите через долгое нажатие на кнопку.', 3500);
     return;
   }
   try {

@@ -362,7 +362,7 @@ export function joinLines(lines, vertical) {
   return out;
 }
 
-export function clusterFreeLines(lines) {
+export function clusterFreeLines(lines, gapFactor = 0.62) {
   const n = lines.length;
   const parent = Array.from({ length: n }, (_, i) => i);
   const find = i => { while (parent[i] !== i) { parent[i] = parent[parent[i]]; i = parent[i]; } return i; };
@@ -377,13 +377,13 @@ export function clusterFreeLines(lines) {
         const gap = Math.max(0, Math.max(a.y, b.y) - Math.min(a.y + a.h, b.y + b.h));
         const overlap = Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x);
         const minW = Math.min(a.w, b.w);
-        if (gap <= h * 0.62 && overlap >= minW * 0.28) union(i, j);
+        if (gap <= h * gapFactor && overlap >= minW * 0.28) union(i, j);
       } else {
         const w = Math.max(a.w, b.w);
         const gap = Math.max(0, Math.max(a.x, b.x) - Math.min(a.x + a.w, b.x + b.w));
         const overlap = Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y);
         const minH = Math.min(a.h, b.h);
-        if (gap <= w * 0.9 && overlap >= minH * 0.3) union(i, j);
+        if (gap <= w * 0.9 * Math.max(1, gapFactor / 0.62) && overlap >= minH * 0.3) union(i, j);
       }
     }
   }
@@ -422,6 +422,37 @@ function makeFreeBlock(lines) {
   return { text: text.trim(), lines: sorted, vertical, bubble: null, bbox, polygon, textOnly: false, flat: false };
 }
 
+/**
+ * Two touching balloons (or two separate thoughts inside one detected white
+ * region) must become independent text regions; otherwise their lines are
+ * joined into one phrase and typeset across the balloon outlines.
+ */
+function makeBubbleClusterBlock(lines, bubble) {
+  const vertical = lines.filter(isVerticalLine).length >= lines.length / 2;
+  const sorted = sortReadingOrder(lines, vertical);
+  const text = joinLines(sorted, vertical);
+  if (!text.trim()) return null;
+  const raw = boundsOfLines(sorted, 0.004);
+  const maxPadX = Math.max(0.025, Math.min(0.07, raw.w * 0.22));
+  const maxPadY = Math.max(0.018, Math.min(0.055, raw.h * 0.18));
+  const b = bubble.bbox;
+  const x0 = Math.max(b.x, raw.x - maxPadX), y0 = Math.max(b.y, raw.y - maxPadY);
+  const x1 = Math.min(b.x + b.w, raw.x + raw.w + maxPadX), y1 = Math.min(b.y + b.h, raw.y + raw.h + maxPadY);
+  const bbox = { x: x0, y: y0, w: Math.max(0.005, x1 - x0), h: Math.max(0.005, y1 - y0) };
+  const polygon = [[bbox.x, bbox.y], [bbox.x + bbox.w, bbox.y], [bbox.x + bbox.w, bbox.y + bbox.h], [bbox.x, bbox.y + bbox.h]];
+  const runs = sorted.map(line => [line.x, line.y, line.x + line.w, line.y + line.h]);
+  const ink = {
+    center: [bbox.x + bbox.w / 2, bbox.y + bbox.h / 2],
+    height: bbox.h, runs, slanted: Boolean(bubble.ink && bubble.ink.slanted)
+  };
+  if (bubble.ink && bubble.ink.color) ink.color = bubble.ink.color;
+  const part = {
+    polygon, bbox, background: bubble.background || '#ffffff', ink,
+    lineHeight: bubble.lineHeight
+  };
+  return { text: text.trim(), lines: sorted, vertical, bubble: part, bbox, textOnly: false };
+}
+
 export function buildBlocks(lines, bubbles) {
   const buckets = new Map();
   const free = [];
@@ -442,8 +473,19 @@ export function buildBlocks(lines, bubbles) {
   }
   const blocks = [];
   for (const [index, list] of buckets) {
-    const block = makeBubbleBlock(list, bubbles[index]);
-    if (block) blocks.push(block);
+    const bubble = bubbles[index];
+    // Looser gap threshold inside one bubble: only clearly separate paragraphs
+    // (touching/merged balloons) split; ordinary multi-line speech stays whole.
+    const clusters = clusterFreeLines(list, 1.45);
+    if (clusters.length > 1) {
+      for (const cluster of clusters) {
+        const part = makeBubbleClusterBlock(cluster, bubble);
+        if (part) blocks.push(part);
+      }
+    } else {
+      const block = makeBubbleBlock(list, bubble);
+      if (block) blocks.push(block);
+    }
   }
   for (const cluster of clusterFreeLines(free)) {
     const block = makeFreeBlock(cluster);
